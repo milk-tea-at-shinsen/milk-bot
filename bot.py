@@ -1758,8 +1758,8 @@ class SpeechTestSink(discord.sinks.PCMSink):
         # 人間の音声で、実際にどこまで音量が上がったかを記録する
         rms = audioop.rms(pcm, 2)
         self.max_rms = max(self.max_rms, rms)
-        if rms < 200:
-            return
+        # if rms < 200:
+        #     return
 
         # 経過時間を計測するためのパラメータを用意する
         now = time.monotonic()
