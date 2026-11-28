@@ -2535,7 +2535,8 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
     # 録音処理
     try:
         vc = await voice.channel.connect(timeout=10.0, reconnect=False)
-        vc.start_recording(discord.sinks.PCMSink(), on_recording_finished)
+        # vc.start_recording(discord.sinks.PCMSink(), on_recording_finished)
+        vc.start_recording(SpeechTestSink(), on_recording_finished)
         await asyncio.sleep(10)
         vc.stop_recording()
         await asyncio.wait_for(finished.wait(), timeout=10)
