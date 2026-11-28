@@ -1739,15 +1739,26 @@ class SpeechTestSink(discord.sinks.PCMSink):
         super().__init__()
         self.chunks_by_user = {}
         self.last_voice_at = {}
+        # テスト1回分の受信状況を記録する
+        self.write_count = 0
+        self.human_count = 0
+        self.max_rms = 0
 
     def write(self, data, user):
-        # 発言者情報がない場合と、発言者がbotの場合は除く
+        # 除外する前に、Pycordから呼ばれた回数を数える
+        self.write_count += 1
         if user is None or user.bot:
             return
 
-        # PCMを取り出し、音量が閾値未満の場合は無音扱いとして除く
+        self.human_count += 1
         pcm = data if isinstance(data, bytes) else data.pcm
-        if not pcm or audioop.rms(pcm, 2) < 200:
+        if not pcm:
+            return
+
+        # 人間の音声で、実際にどこまで音量が上がったかを記録する
+        rms = audioop.rms(pcm, 2)
+        self.max_rms = max(self.max_rms, rms)
+        if rms < 200:
             return
 
         # 経過時間を計測するためのパラメータを用意する
@@ -2491,6 +2502,12 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
     # 録音終了後の処理を定義
     async def on_recording_finished(sink):
         try:
+            print(
+                f"[voice_receive_test] writes={sink.write_count} "
+                f"human={sink.human_count} max_rms={sink.max_rms}",
+                flush=True,
+            )
+            
             # 人間の音声がなければ、ファイルは作らずに終了する
             if not sink.chunks_by_user:
                 return
