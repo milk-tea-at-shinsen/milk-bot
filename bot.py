@@ -20,6 +20,10 @@ import requests
 from functools import wraps
 import inspect
 from dotenv import load_dotenv
+import audioop
+import tempfile
+import time
+import wave
 
 load_dotenv()
 
@@ -1725,6 +1729,39 @@ class NpcAttackPlanSelect(View):
         await interaction.channel.send(
             content=message
         )
+    
+#---------------
+# 録音関係
+#---------------
+#=====録音テスト=====
+class SpeechTestSink(discord.sinks.PCMSink):
+    def __init__(self):
+        super().__init__()
+        self.chunks_by_user = {}
+        self.last_voice_at = {}
+
+    def write(self, data, user):
+        # 発言者情報がない場合と、発言者がbotの場合は除く
+        if user is None or user.bot:
+            return
+
+        # PCMを取り出し、音量が閾値未満の場合は無音扱いとして除く
+        pcm = data if isinstance(data, bytes) else data.pcm
+        if not pcm or audioop.rms(pcm, 2) < 200:
+            return
+
+        # 経過時間を計測するためのパラメータを用意する
+        now = time.monotonic()
+        chunks = self.chunks_by_user.setdefault(user.id, [])
+        last_voice_at = self.last_voice_at.get(user.id)
+
+        # 最初の発言又は最後の発言から1.5秒経過した場合には、次の入れ物を作る
+        if last_voice_at is None or now - last_voice_at >= 1.5:
+            chunks.append(bytearray())
+
+        # 最新の入れ物に音声を追加し、最後に声を受信した時刻を更新する
+        chunks[-1].extend(pcm)
+        self.last_voice_at[user.id] = now
 
 #====================
 # イベントハンドラ
@@ -2436,30 +2473,49 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
 
     # すでに録音を開始している場合はエラーを返す
     if ctx.guild.voice_client is not None:
-        await ctx.respond("⚠️すでに録音中だよ", ephemeral=True)
+        await ctx.respond("⚠️すでに録音が開始されているよ", ephemeral=True)
         return
 
-    # すでにセッションが開始されている倍はエラーを返す
+    # すでにセッションが開始されている場合はエラーを返す
     if active_meeting_session is not None:
         await ctx.respond("⚠️すでにセッションが開始されているよ", ephemeral=True)
         return
 
     await ctx.respond("🔊音声受信テストを準備中。BotがVCに入ったら話してね")
 
-    vc = None
-    finished = asyncio.Event()
-    received_bytes = {}
+    # 変数の準備
+    vc = None                   # VoiceClientを入れる変数
+    finished = asyncio.Event()  # 録音停止を待つスイッチ
+    received_bytes = {}         # 受け取った音声のバイナリデータを入れる変数
 
+    # 録音終了後の処理を定義
     async def on_recording_finished(sink):
         try:
-            for user_id, audio in sink.audio_data.items():
-                audio.file.seek(0, os.SEEK_END)
-                received_bytes[user_id] = audio.file.tell()
+            # 人間の音声がなければ、ファイルは作らずに終了する
+            if not sink.chunks_by_user:
+                return
+
+            output_dir = tempfile.mkdtemp(prefix="voice-test-")
+
+            for user_id, chunks in sink.chunks_by_user.items():
+                # 既存のテストログ用に、話者ごとの受信バイト数を集計する
+                received_bytes[user_id] = sum(len(chunk) for chunk in chunks)
+
+                # 最後の発話も含め、区間ごとにWAVを1本ずつ作る
+                for index, chunk in enumerate(chunks, start=1):
+                    path = os.path.join(output_dir, f"{user_id}_{index}.wav")
+                    with wave.open(path, "wb") as wav:
+                        wav.setnchannels(2)
+                        wav.setsampwidth(2)
+                        wav.setframerate(48_000)
+                        wav.writeframes(chunk)
+
+                    print(f"[voice_receive_test] WAV: {path}", flush=True)
         finally:
-            for audio in sink.audio_data.values():
-                audio.file.close()
+            # コールバックの処理が終わったことを、待機中のテスト本体に知らせる
             finished.set()
 
+    # 録音処理
     try:
         vc = await voice.channel.connect(timeout=10.0, reconnect=False)
         vc.start_recording(discord.sinks.PCMSink(), on_recording_finished)
