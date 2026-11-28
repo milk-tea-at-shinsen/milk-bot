@@ -1,4 +1,4 @@
-py-cord[voice]==2.5.2dev168+g673a315f9
+py-cord[voice]==2.8.2.dev168+g673a315f9
 emoji>=2.2.0
 google-cloud-vision
 google-genai
