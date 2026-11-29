@@ -1375,6 +1375,20 @@ def make_attack_npc_mail(guild_id):
 
     return "\\n\\n".join(lines)
 
+#---------------
+# 録音関係
+#---------------
+#=====wavファイルの書き出し=====
+def write_test_wav(path, pcm):
+    # 書き出しは音声受信とは別のスレッドで行う
+    with wave.open(path, "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48_000)
+        wav.writeframes(pcm)
+
+    print(f"[voice_receive_test] WAV: {path}", flush=True)
+
 #===============
 # クラス定義
 #===============
@@ -1735,11 +1749,17 @@ class NpcAttackPlanSelect(View):
 #---------------
 #=====録音テスト=====
 class SpeechTestSink(discord.sinks.PCMSink):
-    def __init__(self):
+    def __init__(self, output_dir, wav_executor):
         super().__init__()
-        self.chunks_by_user = {}
+        self.output_dir = output_dir
+        self.wav_executor = wav_executor
+        self.current_pcm_by_user = {}
         self.last_voice_at = {}
-        # テスト1回分の受信状況を記録する
+        self.segment_count = {}
+        self.wav_jobs = []
+        self.received_bytes = {}
+
+        # 受信状況をテスト終了時に確認する
         self.write_count = 0
         self.human_count = 0
         self.max_rms = 0
@@ -1763,17 +1783,34 @@ class SpeechTestSink(discord.sinks.PCMSink):
 
         # 経過時間を計測するためのパラメータを用意する
         now = time.monotonic()
-        chunks = self.chunks_by_user.setdefault(user.id, [])
-        last_voice_at = self.last_voice_at.get(user.id)
+        user_id = user.id
+        last_voice_at = self.last_voice_at.get(user_id)
 
-        # 最初の発言又は最後の発言から1.5秒経過した場合には、次の入れ物を作る
-        if last_voice_at is None or now - last_voice_at >= 1.5:
-            chunks.append(bytearray())
+        # 次の発話が来たら、前の発話をWAV書き出しに回す
+        if last_voice_at is not None and now - last_voice_at >= 1.5:
+            self.flush_user(user_id)
 
-        # 最新の入れ物に音声を追加し、最後に声を受信した時刻を更新する
-        chunks[-1].extend(pcm)
-        self.last_voice_at[user.id] = now
+        # 初回または区切り直後は、新しい箱に今回の音声を入れる
+        current_pcm = self.current_pcm_by_user.setdefault(user_id, bytearray())
+        current_pcm.extend(pcm)
+        self.last_voice_at[user_id] = now
 
+    def flush_user(self, user_id):
+        # 古い箱を辞書から取り出し、その箱ごと書き出し側に渡す
+        completed_pcm = self.current_pcm_by_user.pop(user_id, None)
+        if not completed_pcm:
+            return
+
+        index = self.segment_count.get(user_id, 0) + 1
+        self.segment_count[user_id] = index
+        path = os.path.join(self.output_dir, f"{user_id}_{index}.wav")
+
+        job = self.wav_executor.submit(write_test_wav, path, completed_pcm)
+        self.wav_jobs.append(job)
+        self.received_bytes[user_id] = (
+            self.received_bytes.get(user_id, 0) + len(completed_pcm)
+        )
+        
 #====================
 # イベントハンドラ
 #====================
@@ -2495,55 +2532,36 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
     await ctx.respond("🔊音声受信テストを準備中。BotがVCに入ったら話してね")
 
     # 変数の準備
-    vc = None                   # VoiceClientを入れる変数
-    finished = asyncio.Event()  # 録音停止を待つスイッチ
-    received_bytes = {}         # 受け取った音声のバイナリデータを入れる変数
+    vc = None
+    finished = asyncio.Event()
 
-    # 録音終了後の処理を定義
-    async def on_recording_finished(sink):
-        try:
-            print(
-                f"[voice_receive_test] writes={sink.write_count} "
-                f"human={sink.human_count} max_rms={sink.max_rms}",
-                flush=True,
-            )
-            
-            # 人間の音声がなければ、ファイルは作らずに終了する
-            if not sink.chunks_by_user:
-                return
+    async def on_recording_finished(_sink):
+        # 録音の終了を待ってから、残った発話を取り出す
+        finished.set()
 
-            output_dir = tempfile.mkdtemp(prefix="voice-test-")
-
-            for user_id, chunks in sink.chunks_by_user.items():
-                # 既存のテストログ用に、話者ごとの受信バイト数を集計する
-                received_bytes[user_id] = sum(len(chunk) for chunk in chunks)
-
-                # 最後の発話も含め、区間ごとにWAVを1本ずつ作る
-                for index, chunk in enumerate(chunks, start=1):
-                    path = os.path.join(output_dir, f"{user_id}_{index}.wav")
-                    with wave.open(path, "wb") as wav:
-                        wav.setnchannels(2)
-                        wav.setsampwidth(2)
-                        wav.setframerate(48_000)
-                        wav.writeframes(chunk)
-
-                    print(f"[voice_receive_test] WAV: {path}", flush=True)
-        finally:
-            # コールバックの処理が終わったことを、待機中のテスト本体に知らせる
-            finished.set()
-
-    # 録音処理
     try:
         vc = await voice.channel.connect(timeout=10.0, reconnect=False)
-        # vc.start_recording(discord.sinks.PCMSink(), on_recording_finished)
-        vc.start_recording(SpeechTestSink(), on_recording_finished)
-        await asyncio.sleep(10)
-        vc.stop_recording()
-        await asyncio.wait_for(finished.wait(), timeout=10)
 
-        print(f"[voice_receive_test] bytes_by_user={received_bytes}", flush=True)
-        speakers = sum(size > 0 for size in received_bytes.values())
-        result = f"⏹️ テスト終了。音声を受信したユーザーは {speakers} 人だよ"
+        output_dir = tempfile.mkdtemp(prefix="voice-test-")
+        # WAVは1本ずつ書き出す
+        with ThreadPoolExecutor(max_workers=1) as wav_executor:
+            sink = SpeechTestSink(output_dir, wav_executor)
+            vc.start_recording(sink, on_recording_finished)
+            await asyncio.sleep(10)
+            vc.stop_recording()
+            await asyncio.wait_for(finished.wait(), timeout=10)
+
+            # 次の発話が来ないまま終了した区間も書き出す
+            for user_id in list(sink.current_pcm_by_user):
+                sink.flush_user(user_id)
+
+            # WAV書き出しの完了を待ち、失敗があれば例外として受け取る
+            await asyncio.gather(
+                *(asyncio.wrap_future(job) for job in sink.wav_jobs)
+            )
+
+        print(f"[voice_receive_test] bytes_by_user={sink.received_bytes}", flush=True)
+        result = f"⏹️ テスト終了。音声を受信したユーザーは {len(sink.received_bytes)} 人だよ"
     except Exception as e:
         print(f"[voice_receive_test] {type(e).__name__}: {e}", flush=True)
         result = "⚠️ 音声受信テストに失敗したよ。VPSのログを確認してね"
