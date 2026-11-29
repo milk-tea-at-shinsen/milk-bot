@@ -24,6 +24,7 @@ import audioop
 import tempfile
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 load_dotenv()
 
