@@ -1380,7 +1380,7 @@ def make_attack_npc_mail(guild_id):
 # 録音関係
 #---------------
 #=====wavファイルの書き出し=====
-def write_test_wav(path, pcm):
+def write_test_wav(path, pcm, started_at):
     # 書き出しは音声受信とは別のスレッドで行う
     with wave.open(path, "wb") as wav:
         wav.setnchannels(2)
@@ -1388,7 +1388,11 @@ def write_test_wav(path, pcm):
         wav.setframerate(48_000)
         wav.writeframes(pcm)
 
-    print(f"[voice_receive_test] WAV: {path}", flush=True)
+    # ファイルの保存時刻と区別できるように、発話開始時刻を表示する
+    print(
+        f"[voice_receive_test] WAV: {path} started_at={started_at.isoformat()}",
+        flush=True,
+    )
 
 #===============
 # クラス定義
@@ -1759,7 +1763,10 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.segment_count = {}
         self.wav_jobs = []
         self.received_bytes = {}
-
+        
+        # 話者ごとに、現在の発話の開始時刻を保持する
+        self.segment_started_at = {}
+        
         # 受信状況をテスト終了時に確認する
         self.write_count = 0
         self.human_count = 0
@@ -1791,9 +1798,12 @@ class SpeechTestSink(discord.sinks.PCMSink):
         if last_voice_at is not None and now - last_voice_at >= 1.5:
             self.flush_user(user_id)
 
-        # 初回または区切り直後は、新しい箱に今回の音声を入れる
-        current_pcm = self.current_pcm_by_user.setdefault(user_id, bytearray())
-        current_pcm.extend(pcm)
+        # 新しい発話の箱を作るときだけ、先頭の音声片を受け取った時刻を記録する
+        if user_id not in self.current_pcm_by_user:
+            self.current_pcm_by_user[user_id] = bytearray()
+            self.segment_started_at[user_id] = datetime.now(JST)
+        
+        self.current_pcm_by_user[user_id].extend(pcm)
         self.last_voice_at[user_id] = now
 
     def flush_user(self, user_id):
@@ -1806,7 +1816,9 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.segment_count[user_id] = index
         path = os.path.join(self.output_dir, f"{user_id}_{index}.wav")
 
-        job = self.wav_executor.submit(write_test_wav, path, completed_pcm)
+        # 発話の開始時刻もPCMと一緒に書き出し側へ渡す
+        started_at = self.segment_started_at.pop(user_id)
+        job = self.wav_executor.submit(write_test_wav, path, completed_pcm, started_at)
         self.wav_jobs.append(job)
         self.received_bytes[user_id] = (
             self.received_bytes.get(user_id, 0) + len(completed_pcm)
