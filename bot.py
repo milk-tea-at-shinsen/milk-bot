@@ -2528,6 +2528,10 @@ async def recording_start(ctx: discord.ApplicationContext):
     command_channel = ctx.channel
     voice_channel = ctx.author.voice.channel
 
+    if ctx.guild.voice_client is not None:
+        await ctx.respond("⚠️すでにVCに接続しているよ", ephemeral=True)
+        return
+
     # 録音セッションに記録を行う
     active_meeting_session = {
         "guild_id": ctx.guild.id,
@@ -2542,7 +2546,55 @@ async def recording_start(ctx: discord.ApplicationContext):
         "publishing": False,
         "events": [],
     }
-    await ctx.interaction.response.send_message("⏺️ボイスチャットの録音を開始したよ🫡")
+
+    session = active_meeting_session
+    session["ready"] = False
+    session["voice_client"] = None
+    session["finished"] = asyncio.Event()
+    session["audio_processed"] = False
+    session["audio_errors"] = []
+    session["processed_jobs"] = set()
+
+    await ctx.respond("🔊録音を準備しているよ")
+
+    async def on_recording_finished(_sink):
+        session["finished"].set()
+
+    try:
+        session["output_dir"] = tempfile.mkdtemp(prefix="meeting-voice-")
+        session["wav_executor"] = ThreadPoolExecutor(max_workers=1)
+        session["sink"] = SpeechTestSink(
+            session["output_dir"],
+            session["wav_executor"],
+        )
+
+        vc = await voice_channel.connect(timeout=10.0, reconnect=False)
+        session["voice_client"] = vc
+        vc.start_recording(session["sink"], on_recording_finished)
+
+        session["ready"] = True
+
+    except Exception as e:
+        session["collecting"] = False
+
+        vc = session["voice_client"]
+        if vc is not None:
+            await vc.disconnect(force=True)
+
+        executor = session.get("wav_executor")
+        if executor is not None:
+            await asyncio.to_thread(executor.shutdown, wait=True)
+
+        active_meeting_session = None
+        print(f"[recording_start] {type(e).__name__}: {e}", flush=True)
+        await ctx.interaction.edit_original_response(
+            content="⚠️録音の開始に失敗したよ。VPSのログを確認してね"
+        )
+        return
+
+    await ctx.interaction.edit_original_response(
+        content="⏺️ボイスチャットの録音を開始したよ🫡"
+    )
 
 #=====/recording_stop コマンド=====
 @bot.slash_command(name="recording_stop", description="録音を停止するよ")
@@ -2563,35 +2615,152 @@ async def recording_stop(ctx: discord.ApplicationContext):
         return
 
     # eventsへの書き込みを停止
-    session["collecting"] = False
-    
-    # コマンドの重複実行の場合はエラーを返す
-    if session["publishing"] == True:
-        await ctx.interaction.response.send_message(f"⚠️いま議事録作成処理中だよ", ephemeral=True)
+    if not session.get("ready", False):
+        await ctx.respond("⚠️録音の準備中だよ", ephemeral=True)
         return
 
-    # eventsが空の場合はエラーを返してセッションを解放する
-    events = session["events"]
-    if not events:
-        active_meeting_session = None
-        await ctx.interaction.response.send_message("️⚠️記録された発言はなかったよ", ephemeral=True)
+    if session["publishing"]:
+        await ctx.respond("⚠️いま停止・議事録作成処理中だよ", ephemeral=True)
         return
-    
-    # 議事録作成処理開始フラグを立てる
+
+    # awaitより前に重複実行を防ぐ
     session["publishing"] = True
+    session["collecting"] = False
 
-    # eventsを議事録作成処理に渡す
-    try:    
-        status_message = await ctx.respond(content="⏹️ボイスチャットの録音を停止したよ🫡")
-        await make_meeting_log(events, ctx.channel, status_message)
+    try:
+        await ctx.respond("⏹️録音を停止して、文字起こしを回収しているよ")
+        status_message = await ctx.interaction.original_response()
+
+        if not session["audio_processed"]:
+            vc = session["voice_client"]
+            sink = session["sink"]
+
+            if vc.recording:
+                vc.stop_recording()
+
+            # 受信処理の終了を確認してから、残りの音声を取り出す
+            await asyncio.wait_for(
+                session["finished"].wait(),
+                timeout=10,
+            )
+
+            for user_id in list(sink.current_pcm_by_user):
+                sink.flush_user(user_id)
+
+            # 文字起こしの完了待ち中は、VCから退出してよい
+            if vc.is_connected():
+                await vc.disconnect(force=True)
+
+            # 再実行時には、すでに回収したジョブを処理しない
+            jobs = {
+                job
+                for job in sink.wav_jobs
+                if job not in session["processed_jobs"]
+            }
+
+            async def get_result(job):
+                try:
+                    event = await asyncio.wrap_future(job)
+                    return job, event, None
+                except Exception as e:
+                    return job, None, e
+
+            for completed in asyncio.as_completed(
+                [get_result(job) for job in jobs]
+            ):
+                job, event, error = await completed
+                session["processed_jobs"].add(job)
+
+                if error is not None:
+                    session["audio_errors"].append(str(error))
+                    print(
+                        f"[recording_stop] STT error: "
+                        f"{type(error).__name__}: {error}",
+                        flush=True,
+                    )
+                    continue
+
+                if event is None:
+                    continue
+
+                path = os.path.join(
+                    session["output_dir"],
+                    event.pop("_wav_filename"),
+                )
+                session["events"].append(event)
+
+                try:
+                    await asyncio.to_thread(os.remove, path)
+                    print(
+                        f"[recording_stop] deleted: {path}",
+                        flush=True,
+                    )
+                except OSError as e:
+                    # イベント追加は成功しているため、削除失敗はログに残す
+                    print(
+                        f"[recording_stop] WAV削除失敗: {path}: {e}",
+                        flush=True,
+                    )
+
+            await asyncio.to_thread(
+                session["wav_executor"].shutdown,
+                wait=True,
+            )
+
+            # 完了済みジョブへの参照を外す
+            sink.wav_jobs.clear()
+            session["processed_jobs"].clear()
+            session["audio_processed"] = True
+
+        # 音声の回収後に、チャットと合わせて発言の有無を判定する
+        events = session["events"]
+
+        if session["audio_errors"]:
+            await status_message.edit(
+                content=(
+                    "⚠️一部の音声の文字起こしに失敗したよ。"
+                    "記録できた発言から議事録を作成するよ。\n"
+                    f"失敗したWAVの確認先: {session['output_dir']}"
+                )
+            )
+
+        if not events:
+            await status_message.edit(
+                content=(
+                    "⚠️議事録にできる発言がなかったよ。\n"
+                    f"音声の確認先: {session['output_dir']}"
+                )
+            )
+        else:
+            # エラー通知を残せるよう、議事録は別メッセージに出す
+            summary_message = await ctx.channel.send(
+                f"{bot.user.display_name}が考え中…🤔"
+            )
+            await make_meeting_log(
+                events,
+                ctx.channel,
+                summary_message,
+            )
+
+            if not session["audio_errors"]:
+                await status_message.edit(
+                    content="⏹️録音を停止して、議事録作成処理が完了したよ"
+                )
+
     except Exception as e:
-        session["publishing"] = False
         print(f"[recording_stop] {type(e).__name__}: {e}", flush=True)
-        await ctx.respond("⚠️議事録の作成に失敗したよ\nもう一度 `/recording_stop` を実行してね", ephemeral=True)
+        await ctx.respond(
+            "⚠️停止・議事録作成処理に失敗したよ。\n"
+            "VPSのログを確認して、もう一度 `/recording_stop` を実行してね",
+            ephemeral=True,
+        )
         return
 
-    # 録音セッションを解放
-    active_meeting_session = None
+    else:
+        active_meeting_session = None
+
+    finally:
+        session["publishing"] = False
 
 #=====/voice_receive_test コマンド=====
 @bot.slash_command(name="voice_receive_test", description="VCの音声受信をテストするよ")
