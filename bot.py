@@ -2635,7 +2635,7 @@ async def recording_stop(ctx: discord.ApplicationContext):
             vc = session["voice_client"]
             sink = session["sink"]
 
-            if vc.recording:
+            if not session["finished"].is_set():
                 vc.stop_recording()
 
             # 受信処理の終了を確認してから、残りの音声を取り出す
