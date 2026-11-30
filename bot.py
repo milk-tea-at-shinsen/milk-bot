@@ -1451,6 +1451,7 @@ def write_test_wav(path, pcm, started_at, user_id, name):
         "name": name,
         "text": text,
         "user_id": user_id,
+        "_wav_filename": os.path.basename(path),
     }
 
 #===============
@@ -2660,7 +2661,25 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
                     continue
 
                 if event is not None:
+                    path = os.path.join(
+                        output_dir,
+                        event.pop("_wav_filename"),
+                    )
                     test_events.append(event)
+
+                    try:
+                        await asyncio.to_thread(os.remove, path)
+                        print(
+                            f"[voice_receive_test] deleted: {path}",
+                            flush=True,
+                        )
+                    except OSError as e:
+                        errors.append(e)
+                        print(
+                            f"[voice_receive_test] WAV削除失敗: "
+                            f"{path}: {e}",
+                            flush=True,
+                        )
 
             test_events.sort(key=lambda item: item["time"])
 
