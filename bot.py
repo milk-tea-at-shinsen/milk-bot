@@ -25,6 +25,9 @@ import tempfile
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from ibm_watson import SpeechToTextV1
+from ibm_cloud_sdk_core.authenticators import IAMAuthenticator
 
 load_dotenv()
 
@@ -1379,8 +1382,52 @@ def make_attack_npc_mail(guild_id):
 #---------------
 # 録音関係
 #---------------
+#=====Watsonによる文字起こし=====
+def transcribe_wav(path):
+    client = SpeechToTextV1(
+        authenticator=IAMAuthenticator(os.environ["WATSON_STT_APIKEY"])
+    )
+    client.set_service_url(os.environ["WATSON_STT_URL"])
+    client.set_http_config({"timeout": 60})
+
+    # 保存済みのステレオWAVを、送信用のモノラルWAVに変換する
+    with wave.open(path, "rb") as source:
+        pcm = source.readframes(source.getnframes())
+        sample_width = source.getsampwidth()
+        sample_rate = source.getframerate()
+        channels = source.getnchannels()
+
+    if sample_width != 2 or channels != 2:
+        raise ValueError("16bit・ステレオのWAVを想定しています")
+
+    mono_pcm = audioop.tomono(pcm, sample_width, 0.5, 0.5)
+
+    with BytesIO() as audio:
+        with wave.open(audio, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(sample_width)
+            wav.setframerate(sample_rate)
+            wav.writeframes(mono_pcm)
+
+        audio.seek(0)
+        response = client.recognize(
+            audio=audio,
+            content_type="audio/wav",
+            model=os.getenv("WATSON_STT_MODEL", "ja-JP_Multimedia"),
+        ).get_result()
+
+    texts = []
+    for result in response.get("results", []):
+        alternatives = result.get("alternatives", [])
+        if alternatives:
+            text = alternatives[0].get("transcript", "").strip()
+            if text:
+                texts.append(text)
+
+    return " ".join(texts)
+
 #=====wavファイルの書き出し=====
-def write_test_wav(path, pcm, started_at):
+def write_test_wav(path, pcm, started_at, user_id, name):
     # 書き出しは音声受信とは別のスレッドで行う
     with wave.open(path, "wb") as wav:
         wav.setnchannels(2)
@@ -1393,6 +1440,18 @@ def write_test_wav(path, pcm, started_at):
         f"[voice_receive_test] WAV: {path} started_at={started_at.isoformat()}",
         flush=True,
     )
+
+    text = transcribe_wav(path)
+    if not text:
+        print(f"[voice_receive_test] STT empty: {path}", flush=True)
+        return None
+        
+        return {
+            "time": started_at,
+            "name": name,
+            "text": text,
+            "user_id": user_id,
+        }
 
 #===============
 # クラス定義
@@ -1763,6 +1822,7 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.segment_count = {}
         self.wav_jobs = []
         self.received_bytes = {}
+        self.names_by_user = {}
         
         # 話者ごとに、現在の発話の開始時刻を保持する
         self.segment_started_at = {}
@@ -1792,6 +1852,7 @@ class SpeechTestSink(discord.sinks.PCMSink):
         # 経過時間を計測するためのパラメータを用意する
         now = time.monotonic()
         user_id = user.id
+        self.names_by_user[user_id] = user.display_name
         last_voice_at = self.last_voice_at.get(user_id)
 
         # 次の発話が来たら、前の発話をWAV書き出しに回す
@@ -1818,7 +1879,16 @@ class SpeechTestSink(discord.sinks.PCMSink):
 
         # 発話の開始時刻もPCMと一緒に書き出し側へ渡す
         started_at = self.segment_started_at.pop(user_id)
-        job = self.wav_executor.submit(write_test_wav, path, completed_pcm, started_at)
+        job = self.wav_executor.submit(
+            write_test_wav,
+            path,
+            completed_pcm,
+            started_at,
+            user_id,
+            self.names_by_user[user_id],
+        )
+
+
         self.wav_jobs.append(job)
         self.received_bytes[user_id] = (
             self.received_bytes.get(user_id, 0) + len(completed_pcm)
@@ -2547,6 +2617,7 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
     # 変数の準備
     vc = None
     finished = asyncio.Event()
+    test_events = []
 
     async def on_recording_finished(_sink):
         # 録音の終了を待ってから、残った発話を取り出す
@@ -2568,10 +2639,40 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
             for user_id in list(sink.current_pcm_by_user):
                 sink.flush_user(user_id)
 
-            # WAV書き出しの完了を待ち、失敗があれば例外として受け取る
-            await asyncio.gather(
-                *(asyncio.wrap_future(job) for job in sink.wav_jobs)
+                        # 保存・文字起こしが完了した結果を、
+            # Discordのイベントループ側でeventsへ追加する
+            pending = [
+                asyncio.wrap_future(job)
+                for job in sink.wav_jobs
+            ]
+            errors = []
+
+            for completed in asyncio.as_completed(pending):
+                try:
+                    event = await completed
+                except Exception as e:
+                    errors.append(e)
+                    print(
+                        f"[voice_receive_test] STT error: "
+                        f"{type(e).__name__}: {e}",
+                        flush=True,
+                    )
+                    continue
+
+                if event is not None:
+                    test_events.append(event)
+
+            test_events.sort(key=lambda item: item["time"])
+
+            print(
+                f"[voice_receive_test] events={test_events}",
+                flush=True,
             )
+
+            if errors:
+                raise RuntimeError(
+                    f"{len(errors)}件の保存・文字起こしに失敗しました"
+                ) from errors[0]
 
         print(f"[voice_receive_test] bytes_by_user={sink.received_bytes}", flush=True)
         result = f"⏹️ テスト終了。音声を受信したユーザーは {len(sink.received_bytes)} 人だよ"
