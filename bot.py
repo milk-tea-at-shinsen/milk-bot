@@ -1446,12 +1446,12 @@ def write_test_wav(path, pcm, started_at, user_id, name):
         print(f"[voice_receive_test] STT empty: {path}", flush=True)
         return None
         
-        return {
-            "time": started_at,
-            "name": name,
-            "text": text,
-            "user_id": user_id,
-        }
+    return {
+        "time": started_at,
+        "name": name,
+        "text": text,
+        "user_id": user_id,
+    }
 
 #===============
 # クラス定義
