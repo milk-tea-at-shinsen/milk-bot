@@ -2693,11 +2693,21 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
                     f"{len(errors)}件の保存・文字起こしに失敗しました"
                 ) from errors[0]
 
+            if test_events:
+                status_message = await ctx.channel.send(
+                    f"{bot.user.display_name}が考え中…🤔"
+                )
+                await make_meeting_log(
+                    test_events,
+                    ctx.channel,
+                    status_message,
+                )
+
         print(f"[voice_receive_test] bytes_by_user={sink.received_bytes}", flush=True)
-        result = f"⏹️ テスト終了。音声を受信したユーザーは {len(sink.received_bytes)} 人だよ"
+        result = f"⏹️テスト終了。音声を受信したユーザーは {len(sink.received_bytes)} 人だよ"
     except Exception as e:
         print(f"[voice_receive_test] {type(e).__name__}: {e}", flush=True)
-        result = "⚠️ 音声受信テストに失敗したよ。VPSのログを確認してね"
+        result = "⚠️音声受信テストに失敗したよ。VPSのログを確認してね"
     finally:
         if vc is not None:
             await vc.disconnect(force=True)
