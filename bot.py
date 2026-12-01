@@ -1853,8 +1853,6 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.wav_jobs = []
         self.received_bytes = {}          # 
         self.names_by_user = {}
-        
-        # 話者ごとに、現在の発話の開始時刻を保持する
         self.segment_started_at = {}
         
         # 受信状況をテスト終了時に確認する
@@ -1862,14 +1860,21 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.human_count = 0
         self.max_rms = 0
 
+    
     def write(self, data, user):
         # 除外する前に、Pycordから呼ばれた回数を数える
         self.write_count += 1
+        
+        # 発話者不明または発話者がBotのときは除外
         if user is None or user.bot:
             return
 
         self.human_count += 1
+        
+        # 音声パケットからpcmを取得
         pcm = data if isinstance(data, bytes) else data.pcm
+        
+        # pcmが空なら除外
         if not pcm:
             return
 
