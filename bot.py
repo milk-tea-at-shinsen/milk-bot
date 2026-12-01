@@ -3006,6 +3006,7 @@ async def recording_stop(ctx: discord.ApplicationContext):
         status_message,
     )
 
+"""
 #=====/voice_receive_test コマンド=====
 @bot.slash_command(name="voice_receive_test", description="VCの音声受信をテストするよ")
 async def voice_receive_test(ctx: discord.ApplicationContext):
@@ -3133,6 +3134,7 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
             await vc.disconnect(force=True)
 
     await ctx.interaction.edit_original_response(content=result)
+"""
 
 # Botを起動
 bot.run(os.getenv("DISCORD_TOKEN"))
