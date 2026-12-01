@@ -74,8 +74,7 @@ AI_ATTACHMENT_MIME_TYPES = [
     "image/jpg",
     "image/gif",
     "image/webp",
-    "application/pdf",
-    ""
+    "application/pdf"
 ]
 
 #---添付ファイル数制限エラーメッセージ---
@@ -104,8 +103,6 @@ AI_MAKE_MEETING_SUMMARY_PROMPT =f"""
 - 会議の内容を正確に把握し、要点を簡潔にまとめてください
 - 音声認識による誤認識の可能性や、話し手による言い間違いの可能性も考慮し、文脈から正しい内容を推測してください
 - 会話中に出てくる固有名詞は、中国の(歴史上の)地名もしくは建築物の可能性が高いものとして、STTの結果を適宜修正してください
-- 味方陣営の同盟は、夜叉黎明（夜叉/やしゃ）、遊騎士（あそばないと）、猛虎三珍（猛虎/もうこ）、天空の城（天空/てんくう）です
-- 敵陣営の同盟は、Aldea（アルデア）、奏（かなで）、鬼我無常（無常/むじょう）、飛信隊（ひしんたい）です
 - 出力は指定した4項目の見出しと、その内容のみとし、前置きや結びの言葉、メタ情報などは一切含めないでください
 - 4項目の順番は入れ替えないでください
 - 全体の文字数は、Markdown記法や空白などを含めて最大4000文字以内に収めてください
@@ -143,10 +140,10 @@ def preset_dict(guild_id):
             "votes": {},
             "proxy_votes": {},
             "make_list_channels": [],
-            "log_texts": {},
             "ai_chat_channels": [],
             "npc_attack_plans": {},
-            "operation_plans": {}
+            "operation_plans": {},
+            "word_dictionary": {}
         }
         save_all_data()
 
@@ -155,19 +152,22 @@ def initialize_new_dict():
     for guild_id in all_data:
         # 旧rec_sessions辞書が残っている場合は削除
         if "rec_sessions" in all_data[guild_id]:
-                del all_data[guild_id]["rec_sessions"]
-        # log_texts辞書がない場合は追加
-        if "log_texts" not in all_data[guild_id]:
-                all_data[guild_id]["log_texts"] = {}
+            del all_data[guild_id]["rec_sessions"]
+        # 旧log_texts辞書が残っている場合は削除
+        if "log_texts" in all_data[guild_id]:
+            del all_data[guild_id]["log_texts"]
         # ai_chat_channelsリストがない場合は追加
         if "ai_chat_channels" not in all_data[guild_id]:
-                all_data[guild_id]["ai_chat_channels"] = []
+            all_data[guild_id]["ai_chat_channels"] = []
         # npc_attack_plans辞書がない場合は追加
         if "npc_attack_plans" not in all_data[guild_id]:
-                all_data[guild_id]["npc_attack_plans"] = {}
+            all_data[guild_id]["npc_attack_plans"] = {}
         # operation_plans辞書がない場合は追加
         if "operation_plans" not in all_data[guild_id]:
-                all_data[guild_id]["operation_plans"] = {}
+            all_data[guild_id]["operation_plans"] = {}
+        # word_dictionary辞書がない場合は追加
+        if "word_dictionary" not in all_data[guild_id]:
+            all_data[guild_id]["word_dictionary"] = {}
         print(f"all_data: {all_data}")
         
 #===============
@@ -262,28 +262,9 @@ def save_all_data():
         data_to_save[guild_id]["npc_attack_plans"] = {dt.isoformat(): value for dt, value in guild_dict["npc_attack_plans"].items()}
         # operation_plans辞書のdatetime型をisoformatに直してから保存
         data_to_save[guild_id]["operation_plans"] = {dt.isoformat(): value for dt, value in guild_dict["operation_plans"].items()}
-        # log_texts辞書を空にしてから保存
-        data_to_save[guild_id]["log_texts"] = {}
 
     print(f"data_to_save: {data_to_save}")
     export_data(data_to_save, "all_data")
-
-# #---リマインダー---
-# def save_reminders():
-#     reminders_to_save = {dt.isoformat(): value for dt, value in reminders.items()}
-#     export_data(reminders_to_save, "reminders")
-
-# #---投票---
-# def save_votes():
-#     export_data(votes, "votes")
-
-# #---代理投票---
-# def save_proxy_votes():
-#     export_data(proxy_votes, "proxy_votes")
-
-# #---リスト化対象チャンネル---
-# def save_make_list_channels():
-#     export_data(make_list_channels, "make_list_channels")
 
 #=====辞書への登録処理=====
 #---リマインダー辞書---
@@ -359,18 +340,25 @@ def add_ai_channel(guild_id, channel_id):
     # json保存前処理
     save_all_data()
 
-#---ログテキスト辞書---
-def add_log_text(guild_id, channel_id):
-    print("[start: add_log_text]")
-
-    log_texts = all_data[guild_id]["log_texts"]
-    # channel_idが辞書になければ辞書に行を追加
-    if channel_id not in log_texts:
-        log_texts[channel_id] = []
-
 #---攻城予定辞書---
 def add_npc_attack_plan(guild_id, dt, target, main_force, tank_unit, comment=None):
     npc_attack_plans = all_data[guild_id]["npc_attack_plans"]
+    # 日時が辞書になければ辞書に行を追加
+    if dt not in npc_attack_plans:
+        npc_attack_plans[dt] = []
+    # 辞書に項目を登録
+    npc_attack_plans[dt].append(
+        {"target": target,
+         "main_force": main_force,
+         "tank_unit": tank_unit,
+         "comment": comment}
+    )
+    # json保存前処理
+    save_all_data()
+
+#---単語登録辞書---
+def add_word_dictionary(guild_id, word, reading, meaning, misrecognitions):
+    word_dictionary = all_data[guild_id]["word_dictionary"]
     # 日時が辞書になければ辞書に行を追加
     if dt not in npc_attack_plans:
         npc_attack_plans[dt] = []
@@ -471,18 +459,6 @@ def remove_ai_channel(guild_id, channel_id, channel_name):
     else:
         print(f"削除対象のチャンネルがありません")
         return None
-
-#---ログテキスト辞書---
-def remove_log_text(guild_id, channel_id, channel_name):
-    print("[start: remove_log_texts]")
-    log_texts = all_data[guild_id]["log_texts"]
-    if channel_id in log_texts:
-        del log_texts[channel_id]
-        print(f"{channel_name}の録音セッションを終了")
-        return
-    else:
-        print(f"{channel_name}の録音セッションがありません")
-        return
 
 #---攻城予定辞書---
 def remove_npc_attack_plan(guild_id, dt, idx=None):
@@ -746,18 +722,6 @@ def remove_tmp_file(filename: str):
 #---------------
 # リマインダー関係
 #---------------
-#=====リマインダー削除=====
-# async def handle_remove_reminder(interaction, guild_id, dt, idx):
-#         removed = remove_reminder(guild_id, dt, idx)
-
-#         # 削除完了メッセージの送信
-#         await interaction.message.delete()
-#         await interaction.followup.send(
-#             content=f"リマインダーを削除したよ🫡: {dt.strftime('%Y/%m/%d %H:%M')} - {removed['msg']}",
-#             allowed_mentions=discord.AllowedMentions.none(),
-#             ephemeral=True
-#         )
-
 #=====通知用ループ処理=====
 async def per_minute_loop():
     await bot.wait_until_ready()
