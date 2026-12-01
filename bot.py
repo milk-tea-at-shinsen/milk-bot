@@ -1845,6 +1845,7 @@ class SpeechTestSink(discord.sinks.PCMSink):
     # プロパティを用意
     def __init__(self, output_dir, wav_executor):
         super().__init__()
+        self.audio_lock = threading.RLock()
         self.output_dir = output_dir      # 出力先ディレクトリ
         self.wav_executor = wav_executor  # waveファイルの処理実行インスタンス
         self.current_pcm_by_user = {}     # 発話者ごとの音声の入れ物
@@ -1860,8 +1861,11 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.human_count = 0
         self.max_rms = 0
 
-    
     def write(self, data, user):
+        with self.audio_lock:
+            self._write(data, user)
+
+    def _write(self, data, user):
         # 除外する前に、Pycordから呼ばれた回数を数える
         self.write_count += 1
         
@@ -1903,6 +1907,10 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.last_voice_at[user_id] = now
 
     def flush_user(self, user_id):
+        with self.audio_lock:
+            self._flush_user(user_id)
+
+    def _flush_user(self, user_id):
         # 古い箱を辞書から取り出し、その箱ごと書き出し側に渡す
         completed_pcm = self.current_pcm_by_user.pop(user_id, None)
         if not completed_pcm:
@@ -1928,7 +1936,24 @@ class SpeechTestSink(discord.sinks.PCMSink):
         self.received_bytes[user_id] = (
             self.received_bytes.get(user_id, 0) + len(completed_pcm)
         )
-        
+
+    def flush_idle(self):
+        with self.audio_lock:
+            now = time.monotonic()
+
+            for user_id in list(self.current_pcm_by_user):
+                last = self.last_voice_at.get(user_id)
+
+                if last is not None and now - last >= 1.5:
+                    self._flush_user(user_id)
+
+    async def monitor_idle(self, finished):
+        while not finished.is_set():
+            await asyncio.sleep(0.25)
+
+            if not finished.is_set():
+                self.flush_idle()
+
 #====================
 # イベントハンドラ
 #====================
@@ -2606,6 +2631,10 @@ async def recording_start(ctx: discord.ApplicationContext):
         session["voice_client"] = vc
         vc.start_recording(session["sink"], on_recording_finished)
 
+        session["idle_task"] = asyncio.create_task(
+            session["sink"].monitor_idle(session["finished"])
+        )
+
         session["ready"] = True
 
     except Exception as e:
@@ -2668,6 +2697,16 @@ async def recording_stop(ctx: discord.ApplicationContext):
         if not session["audio_processed"]:
             vc = session["voice_client"]
             sink = session["sink"]
+            
+            # 最後の音声回収・ワーカー終了より先に、定期チェックを止める
+            idle_task = session.get("idle_task")
+            if idle_task is not None:
+                idle_task.cancel()
+                try:
+                    await idle_task
+                except asyncio.CancelledError:
+                    pass
+                session["idle_task"] = None
 
             if not session["finished"].is_set():
                 vc.stop_recording()
