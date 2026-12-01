@@ -1842,15 +1842,16 @@ class NpcAttackPlanSelect(View):
 #---------------
 #=====録音テスト=====
 class SpeechTestSink(discord.sinks.PCMSink):
+    # プロパティを用意
     def __init__(self, output_dir, wav_executor):
         super().__init__()
-        self.output_dir = output_dir
-        self.wav_executor = wav_executor
-        self.current_pcm_by_user = {}
-        self.last_voice_at = {}
+        self.output_dir = output_dir      # 出力先ディレクトリ
+        self.wav_executor = wav_executor  # waveファイルの処理実行インスタンス
+        self.current_pcm_by_user = {}     # 発話者ごとの音声の入れ物
+        self.last_voice_at = {}           # 発話者ごとの最終発言カウンター値の入れ物
         self.segment_count = {}
         self.wav_jobs = []
-        self.received_bytes = {}
+        self.received_bytes = {}          # 
         self.names_by_user = {}
         
         # 話者ごとに、現在の発話の開始時刻を保持する
@@ -2837,7 +2838,7 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
             for user_id in list(sink.current_pcm_by_user):
                 sink.flush_user(user_id)
 
-                        # 保存・文字起こしが完了した結果を、
+            # 保存・文字起こしが完了した結果を、
             # Discordのイベントループ側でeventsへ追加する
             pending = [
                 asyncio.wrap_future(job)
