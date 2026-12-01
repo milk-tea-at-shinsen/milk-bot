@@ -74,7 +74,8 @@ AI_ATTACHMENT_MIME_TYPES = [
     "image/jpg",
     "image/gif",
     "image/webp",
-    "application/pdf"
+    "application/pdf",
+    ""
 ]
 
 #---添付ファイル数制限エラーメッセージ---
@@ -90,7 +91,7 @@ AI_ATTACHMENT_SIZE_ERROR_MESSAGE = (
 #---添付ファイル種類制限エラーメッセージ---
 AI_ATTACHMENT_TYPE_ERROR_MESSAGE = (
     "⚠️ごめんね、みるぼが読めるのは画像(png, jpeg, gif, webp)と\n"
-    "pdfだけなんだにゃ〜💦"
+    "pdf、csvだけなんだにゃ〜💦"
 )
 
 #---会議ログ生成プロンプト---
@@ -561,7 +562,49 @@ async def get_ai_attachment(message):
     # 添付ファイルのサイズが10MBを超える場合はエラーを返す
     if attachment.size > AI_ATTACHMENT_MAX_BYTES:
         return None, AI_ATTACHMENT_SIZE_ERROR_MESSAGE
-    
+
+    # CSVはテキストとして読み込む
+    mime_type = (
+        (attachment.content_type or "")
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
+    is_csv = (
+        attachment.filename.lower().endswith(".csv")
+        or mime_type in ("text/csv", "application/csv", "text/x-csv")
+    )
+
+    if is_csv:
+        raw = await attachment.read()
+
+        # UTF-8（BOM付き含む）と、日本語ExcelのCP932に対応
+        csv_text = None
+        for encoding in ("utf-8-sig", "cp932"):
+            try:
+                csv_text = raw.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+
+        if csv_text is None:
+            return None, (
+                "⚠️CSVの文字コードを読み取れなかったよ。\n"
+                "UTF-8で保存して、もう一度添付してね"
+            )
+
+        if not csv_text.strip():
+            return None, "⚠️CSVファイルの中身が空だよ"
+
+        attachment_part = types.Part.from_text(
+            text=(
+                "以下は添付されたCSVの内容です。\n"
+                "ユーザーの依頼に沿って、このデータを参照してください。\n\n"
+                f"{csv_text}"
+            )
+        )
+        return attachment_part, None
+
     # 添付ファイルの種類が指定されたもの以外の場合はエラーを返す
     if attachment.content_type not in AI_ATTACHMENT_MIME_TYPES:
         return None, AI_ATTACHMENT_TYPE_ERROR_MESSAGE
