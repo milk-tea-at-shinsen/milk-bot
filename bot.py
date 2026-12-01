@@ -692,7 +692,7 @@ def remove_tmp_file(filename: str):
         else:
             print(f"error: file not found")
     except Exception as e:
-        print(f"error deleting: {filename}: {#=====手動停止・自動停止の共通処理=====
+        print(f"error deleting: {filename}: {e}")
 
 #===============
 # 個別処理関数
