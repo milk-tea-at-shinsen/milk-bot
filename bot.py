@@ -1633,8 +1633,8 @@ async def finish_recording(session, channel, status_message=None):
         if session["audio_errors"]:
             await status_message.edit(
                 content=(
-                    "⚠️一部の音声の文字起こしに失敗したよ。"
-                    "記録できた発言から議事録を作成するよ。\n"
+                    "⚠️一部の音声の文字起こしに失敗したよ"
+                    "記録できた発言から議事録を作成するよ\n"
                     f"失敗したWAVの確認先: {session['output_dir']}"
                 )
             )
@@ -1642,7 +1642,7 @@ async def finish_recording(session, channel, status_message=None):
         if not events:
             await status_message.edit(
                 content=(
-                    "⚠️議事録にできる発言がなかったよ。\n"
+                    "⚠️議事録にできる発言がなかったよ\n"
                     f"音声の確認先: {session['output_dir']}"
                 )
             )
@@ -1659,14 +1659,14 @@ async def finish_recording(session, channel, status_message=None):
 
             if not session["audio_errors"]:
                 await status_message.edit(
-                    content="⏹️録音を停止して、議事録作成処理が完了したよ"
+                    content="⏹️録音を停止して、議事録作成処理が完了したよ🫡"
                 )
 
     except Exception as e:
         print(f"[recording_stop] {type(e).__name__}: {e}", flush=True)
         await channel.send(
             "⚠️停止・議事録作成処理に失敗したよ。\n"
-            "VPSのログを確認して、もう一度 `/recording_stop` を実行してね"
+            "ログを確認して、もう一度 `/recording_stop` を実行してね"
         )
         return
 
@@ -2917,7 +2917,7 @@ async def recording_start(ctx: discord.ApplicationContext):
     session["processed_jobs"] = set()
     session["empty_voice_task"] = None
 
-    await ctx.respond("🔊録音を準備しているよ")
+    await ctx.respond(f"{bot.user.display_name}が考え中…🤔")
 
     async def on_recording_finished(_sink):
         session["finished"].set()
@@ -2962,7 +2962,7 @@ async def recording_start(ctx: discord.ApplicationContext):
         active_meeting_session = None
         print(f"[recording_start] {type(e).__name__}: {e}", flush=True)
         await ctx.interaction.edit_original_response(
-            content="⚠️録音の開始に失敗したよ。VPSのログを確認してね"
+            content="⚠️録音の開始に失敗したよ"
         )
         return
 
@@ -2990,14 +2990,14 @@ async def recording_stop(ctx: discord.ApplicationContext):
 
     # eventsへの書き込みを停止
     if not session.get("ready", False):
-        await ctx.respond("⚠️録音の準備中だよ", ephemeral=True)
+        await ctx.respond("⚠️今は録音の準備中だよ", ephemeral=True)
         return
 
     if session["publishing"]:
-        await ctx.respond("⚠️いま停止・議事録作成処理中だよ", ephemeral=True)
+        await ctx.respond("⚠️今は議事録作成処理中だよ", ephemeral=True)
         return
 
-    await ctx.respond("⏹️録音を停止して、文字起こしを回収しているよ")
+    await ctx.respond("⏹️録音を停止して、議事録を作っているよ…🤔")
     status_message = await ctx.interaction.original_response()
 
     await finish_recording(
