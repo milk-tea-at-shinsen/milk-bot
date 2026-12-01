@@ -1450,30 +1450,43 @@ def transcribe_wav(path):
 
     return "".join(texts)
 
-#=====wavファイルの書き出し=====
-def write_test_wav(path, pcm, started_at, user_id, name):
-    # 録音結果からメタ情報を取得
-    with wave.open(path, "wb") as wav:
-        wav.setnchannels(2)
-        wav.setsampwidth(2)
-        wav.setframerate(48_000)
-        wav.writeframes(pcm)
+#=====WAV保存と文字起こしの依頼=====
+def write_test_wav(
+    path, pcm, started_at, user_id, name, stt_executor
+):
+    try:
+        with wave.open(path, "wb") as wav:
+            wav.setnchannels(2)
+            wav.setsampwidth(2)
+            wav.setframerate(48_000)
+            wav.writeframes(pcm)
+    finally:
+        # 保存後は、この関数からPCMへの参照を外す
+        pcm = None
 
-    # ファイルの保存時刻と区別できるように、発話開始時刻を表示する
     print(
-        f"[voice_receive_test] WAV: {path} started_at={started_at.isoformat()}",
+        f"[voice_receive_test] WAV: {path} "
+        f"started_at={started_at.isoformat()}",
         flush=True,
     )
 
-    # waveファイルをSSTに送ってテキストを取得
+    # STT担当にはPCMを渡さない
+    return stt_executor.submit(
+        transcribe_event,
+        path,
+        started_at,
+        user_id,
+        name,
+    )
+
+#=====保存済みWAVからイベントを生成=====
+def transcribe_event(path, started_at, user_id, name):
     text = transcribe_wav(path)
-    
-    # テキストが存在しない場合はemptyをprint
+
     if not text:
         print(f"[voice_receive_test] STT empty: {path}", flush=True)
         return None
-        
-    # events辞書形式で返す
+
     return {
         "time": started_at,
         "name": name,
@@ -1481,6 +1494,11 @@ def write_test_wav(path, pcm, started_at, user_id, name):
         "user_id": user_id,
         "_wav_filename": os.path.basename(path),
     }
+
+#=====保存と文字起こしの両方の完了を待つ=====
+async def wait_audio_job(save_job):
+    stt_job = await asyncio.wrap_future(save_job)
+    return await asyncio.wrap_future(stt_job)
 
 #===============
 # クラス定義
@@ -1843,11 +1861,12 @@ class NpcAttackPlanSelect(View):
 #=====録音テスト=====
 class SpeechTestSink(discord.sinks.PCMSink):
     # プロパティを用意
-    def __init__(self, output_dir, wav_executor):
+    def __init__(self, output_dir, wav_executor, stt_executor):
         super().__init__()
         self.audio_lock = threading.RLock()
         self.output_dir = output_dir      # 出力先ディレクトリ
         self.wav_executor = wav_executor  # waveファイルの処理実行インスタンス
+        self.stt_executor = stt_executor
         self.current_pcm_by_user = {}     # 発話者ごとの音声の入れ物
         self.last_voice_at = {}           # 発話者ごとの最終発言カウンター値の入れ物
         self.segment_count = {}
@@ -1929,6 +1948,7 @@ class SpeechTestSink(discord.sinks.PCMSink):
             started_at,
             user_id,
             self.names_by_user[user_id],
+            self.stt_executor,
         )
 
 
@@ -2622,9 +2642,12 @@ async def recording_start(ctx: discord.ApplicationContext):
     try:
         session["output_dir"] = tempfile.mkdtemp(prefix="meeting-voice-")
         session["wav_executor"] = ThreadPoolExecutor(max_workers=1)
+        session["stt_executor"] = ThreadPoolExecutor(max_workers=1)
+
         session["sink"] = SpeechTestSink(
             session["output_dir"],
             session["wav_executor"],
+            session["stt_executor"],
         )
 
         vc = await voice_channel.connect(timeout=10.0, reconnect=False)
@@ -2645,8 +2668,12 @@ async def recording_start(ctx: discord.ApplicationContext):
             await vc.disconnect(force=True)
 
         executor = session.get("wav_executor")
-        if executor is not None:
-            await asyncio.to_thread(executor.shutdown, wait=True)
+        # 保存担当を先に終了し、STTへの追加依頼がなくなってから
+        # STT担当を終了する
+        for key in ("wav_executor", "stt_executor"):
+            executor = session.get(key)
+            if executor is not None:
+                await asyncio.to_thread(executor.shutdown, wait=True)
 
         active_meeting_session = None
         print(f"[recording_start] {type(e).__name__}: {e}", flush=True)
@@ -2733,7 +2760,7 @@ async def recording_stop(ctx: discord.ApplicationContext):
 
             async def get_result(job):
                 try:
-                    event = await asyncio.wrap_future(job)
+                    event = await wait_audio_job(job)
                     return job, event, None
                 except Exception as e:
                     return job, None, e
@@ -2777,6 +2804,11 @@ async def recording_stop(ctx: discord.ApplicationContext):
 
             await asyncio.to_thread(
                 session["wav_executor"].shutdown,
+                wait=True,
+            )
+            
+            await asyncio.to_thread(
+                session["stt_executor"].shutdown,
                 wait=True,
             )
 
@@ -2871,8 +2903,15 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
 
         output_dir = tempfile.mkdtemp(prefix="voice-test-")
         # WAVは1本ずつ書き出す
-        with ThreadPoolExecutor(max_workers=1) as wav_executor:
-            sink = SpeechTestSink(output_dir, wav_executor)
+        with (
+            ThreadPoolExecutor(max_workers=1) as stt_executor,
+            ThreadPoolExecutor(max_workers=1) as wav_executor,
+        ):
+            sink = SpeechTestSink(
+                output_dir,
+                wav_executor,
+                stt_executor,
+            )
             vc.start_recording(sink, on_recording_finished)
             await asyncio.sleep(10)
             vc.stop_recording()
@@ -2885,7 +2924,7 @@ async def voice_receive_test(ctx: discord.ApplicationContext):
             # 保存・文字起こしが完了した結果を、
             # Discordのイベントループ側でeventsへ追加する
             pending = [
-                asyncio.wrap_future(job)
+                wait_audio_job(job)
                 for job in sink.wav_jobs
             ]
             errors = []
