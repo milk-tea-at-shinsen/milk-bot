@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from ibm_watson import SpeechToTextV1
 from ibm_cloud_sdk_core.authenticators import IAMAuthenticator
+import threading
 
 load_dotenv()
 
@@ -49,11 +50,24 @@ vision_client = vision.ImageAnnotatorClient(credentials=credentials)
 
 #---Gemini API---
 gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+#===================================
+# 定数・グローバル変数・辞書の準備
+#===================================
+#=====タイムゾーンの指定=====
+JST = timezone(timedelta(hours=9), "JST")
+
+#=====AI関係定数=====
+#---エラーメッセージ---
 AI_ERROR_MESSAGE = (
     "⚠️ごめんね、みるぼ、ちょっと調子が悪いみたいにゃ〜💦\n"
     "しばらく時間を置いてから、もう一度試してみてね"
 )
+
+#---添付ファイル容量制限値---
 AI_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024  # 10MB
+
+#---添付ファイル種類制限---
 AI_ATTACHMENT_MIME_TYPES = [
     "image/png",
     "image/jpeg",
@@ -62,17 +76,24 @@ AI_ATTACHMENT_MIME_TYPES = [
     "image/webp",
     "application/pdf"
 ]
+
+#---添付ファイル数制限エラーメッセージ---
 AI_ATTACHMENT_COUNT_ERROR_MESSAGE = (
     "⚠️ごめんね、みるぼが読める添付ファイルは1回に1つまでにゃ〜💦"
 )
+
+#---添付ファイル容量制限エラーメッセージ---
 AI_ATTACHMENT_SIZE_ERROR_MESSAGE = (
     "⚠️ごめんね、添付ファイルは10MBまでにしてほしいにゃ〜💦"
 )
+
+#---添付ファイル種類制限エラーメッセージ---
 AI_ATTACHMENT_TYPE_ERROR_MESSAGE = (
     "⚠️ごめんね、みるぼが読めるのは画像(png, jpeg, gif, webp)と\n"
     "pdfだけなんだにゃ〜💦"
 )
 
+#---会議ログ生成プロンプト---
 AI_MAKE_MEETING_SUMMARY_PROMPT =f"""
 以下は、Discordの会議ログです。
 内容を分析し、以下のガイドラインに従って議事録を作成してください。
@@ -105,58 +126,7 @@ AI_MAKE_MEETING_SUMMARY_PROMPT =f"""
 --- 会議ログ ---
 """
 
-#===================================
-# 定数・グローバル変数・辞書の準備
-#===================================
-#=====タイムゾーンの指定=====
-JST = timezone(timedelta(hours=9), "JST")
-
-#=====辞書読込共通処理=====
-def load_data(data):
-    try:
-        # jsonが存在すれば
-        if os.path.exists(f"./data/{data}.json"):
-            # fileオブジェクト変数に格納
-            with open(f"./data/{data}.json", "r", encoding = "utf-8") as file:
-                print(f"loaded dict: {datetime.now(JST)} - {data}")
-                return json.load(file)
-        else:
-            #jsonが存在しない場合は、戻り値を空の辞書にする
-            print(f"dict {data}: not exist")
-            return {}
-    except Exception as e:
-        print(f"dict {data}: load error: {e}")
-        return {}
-    
-#=====各辞書読込前処理=====
-#---統合辞書---
-raw_data = load_data("all_data")
-try:
-    if raw_data:
-        print("exist raw_data")
-        all_data = {int(key): value for key, value in raw_data.items()}
-        print(f"all_data: {all_data}")
-        for guild_id, guild_dict in all_data.items():
-            # リマインダー辞書キーのdtをdatetime型に戻す
-            all_data[guild_id]["reminders"] = {datetime.fromisoformat(key): value for key, value in guild_dict["reminders"].items()}
-            # 攻城予定辞書キーのdtをdatetime型に戻す
-            all_data[guild_id]["npc_attack_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["npc_attack_plans"].items()}
-            # 作戦予定辞書キーのdtをdatetime型に戻す
-            all_data[guild_id]["operation_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["operation_plans"].items()}
-            # 投票辞書キーのmsg_idをint型に戻す
-            all_data[guild_id]["votes"] = {int(key): value for key, value in guild_dict["votes"].items()}
-            # 代理投票辞書キーのmsg_idをint型に戻す
-            all_data[guild_id]["proxy_votes"] = {int(key): value for key, value in guild_dict["proxy_votes"].items()}
-    else:
-        print("not exist raw_data")
-        all_data = {}
-except Exception as e:
-    print(f"raw_data convert error: {e}")
-    all_data = {}
-
-print(f"dict all_data: {all_data}")
-
-#---録音セッション---
+#=====録音セッション=====
 active_meeting_session = None
 
 #=====辞書プリセット処理=====
@@ -215,6 +185,51 @@ def clean_slash_options(func):
 #---------------
 # 辞書関係
 #---------------
+#=====辞書読込共通処理=====
+def load_data(data):
+    try:
+        # jsonが存在すれば
+        if os.path.exists(f"./data/{data}.json"):
+            # fileオブジェクト変数に格納
+            with open(f"./data/{data}.json", "r", encoding = "utf-8") as file:
+                print(f"loaded dict: {datetime.now(JST)} - {data}")
+                return json.load(file)
+        else:
+            #jsonが存在しない場合は、戻り値を空の辞書にする
+            print(f"dict {data}: not exist")
+            return {}
+    except Exception as e:
+        print(f"dict {data}: load error: {e}")
+        return {}
+    
+#=====各辞書読込前処理=====
+#---統合辞書---
+raw_data = load_data("all_data")
+try:
+    if raw_data:
+        print("exist raw_data")
+        all_data = {int(key): value for key, value in raw_data.items()}
+        print(f"all_data: {all_data}")
+        for guild_id, guild_dict in all_data.items():
+            # リマインダー辞書キーのdtをdatetime型に戻す
+            all_data[guild_id]["reminders"] = {datetime.fromisoformat(key): value for key, value in guild_dict["reminders"].items()}
+            # 攻城予定辞書キーのdtをdatetime型に戻す
+            all_data[guild_id]["npc_attack_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["npc_attack_plans"].items()}
+            # 作戦予定辞書キーのdtをdatetime型に戻す
+            all_data[guild_id]["operation_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["operation_plans"].items()}
+            # 投票辞書キーのmsg_idをint型に戻す
+            all_data[guild_id]["votes"] = {int(key): value for key, value in guild_dict["votes"].items()}
+            # 代理投票辞書キーのmsg_idをint型に戻す
+            all_data[guild_id]["proxy_votes"] = {int(key): value for key, value in guild_dict["proxy_votes"].items()}
+    else:
+        print("not exist raw_data")
+        all_data = {}
+except Exception as e:
+    print(f"raw_data convert error: {e}")
+    all_data = {}
+
+print(f"dict all_data: {all_data}")
+
 #=====辞書をjsonファイルに保存=====
 def export_data(data: dict, name: str):
     try:
@@ -540,6 +555,7 @@ async def get_ai_attachment(message):
     if len(message.attachments) > 1:
         return None, AI_ATTACHMENT_COUNT_ERROR_MESSAGE
 
+    # メッセージから添付ファイルを取得
     attachment = message.attachments[0]
     
     # 添付ファイルのサイズが10MBを超える場合はエラーを返す
@@ -1384,24 +1400,28 @@ def make_attack_npc_mail(guild_id):
 #---------------
 #=====Watsonによる文字起こし=====
 def transcribe_wav(path):
+    # WatsonSSTをクライアントとして呼び込み
     client = SpeechToTextV1(
         authenticator=IAMAuthenticator(os.environ["WATSON_STT_APIKEY"])
     )
     client.set_service_url(os.environ["WATSON_STT_URL"])
     client.set_http_config({"timeout": 60})
 
-    # 保存済みのステレオWAVを、送信用のモノラルWAVに変換する
+    # waveファイルから音声バイナリとメタ情報を取得
     with wave.open(path, "rb") as source:
         pcm = source.readframes(source.getnframes())
         sample_width = source.getsampwidth()
         sample_rate = source.getframerate()
         channels = source.getnchannels()
 
+    # 16bitステレオ以外の場合はエラーを返す
     if sample_width != 2 or channels != 2:
         raise ValueError("16bit・ステレオのWAVを想定しています")
 
+    # 音声をモノラルに変換
     mono_pcm = audioop.tomono(pcm, sample_width, 0.5, 0.5)
 
+    # モノラル変換した音声にメタ情報を付加してwaveファイルに戻す
     with BytesIO() as audio:
         with wave.open(audio, "wb") as wav:
             wav.setnchannels(1)
@@ -1409,13 +1429,17 @@ def transcribe_wav(path):
             wav.setframerate(sample_rate)
             wav.writeframes(mono_pcm)
 
+        # シーク位置を先頭に設定
         audio.seek(0)
+        
+        # waveファイルをWatsonSTTに渡す
         response = client.recognize(
             audio=audio,
             content_type="audio/wav",
             model=os.getenv("WATSON_STT_MODEL", "ja-JP_Multimedia"),
         ).get_result()
 
+    # STT結果をリストに格納
     texts = []
     for result in response.get("results", []):
         alternatives = result.get("alternatives", [])
@@ -1424,11 +1448,11 @@ def transcribe_wav(path):
             if text:
                 texts.append(text)
 
-    return " ".join(texts)
+    return "".join(texts)
 
 #=====wavファイルの書き出し=====
 def write_test_wav(path, pcm, started_at, user_id, name):
-    # 書き出しは音声受信とは別のスレッドで行う
+    # 録音結果からメタ情報を取得
     with wave.open(path, "wb") as wav:
         wav.setnchannels(2)
         wav.setsampwidth(2)
@@ -1441,11 +1465,15 @@ def write_test_wav(path, pcm, started_at, user_id, name):
         flush=True,
     )
 
+    # waveファイルをSSTに送ってテキストを取得
     text = transcribe_wav(path)
+    
+    # テキストが存在しない場合はemptyをprint
     if not text:
         print(f"[voice_receive_test] STT empty: {path}", flush=True)
         return None
         
+    # events辞書形式で返す
     return {
         "time": started_at,
         "name": name,
