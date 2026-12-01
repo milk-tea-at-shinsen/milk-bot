@@ -20,6 +20,15 @@ import requests
 from functools import wraps
 import inspect
 from dotenv import load_dotenv
+import audioop
+import tempfile
+import time
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from ibm_watson import SpeechToTextV1
+from ibm_cloud_sdk_core.authenticators import IAMAuthenticator
+import threading
 
 load_dotenv()
 
@@ -41,11 +50,24 @@ vision_client = vision.ImageAnnotatorClient(credentials=credentials)
 
 #---Gemini API---
 gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+#===================================
+# 定数・グローバル変数・辞書の準備
+#===================================
+#=====タイムゾーンの指定=====
+JST = timezone(timedelta(hours=9), "JST")
+
+#=====AI関係定数=====
+#---エラーメッセージ---
 AI_ERROR_MESSAGE = (
     "⚠️ごめんね、みるぼ、ちょっと調子が悪いみたいにゃ〜💦\n"
     "しばらく時間を置いてから、もう一度試してみてね"
 )
+
+#---添付ファイル容量制限値---
 AI_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024  # 10MB
+
+#---添付ファイル種類制限---
 AI_ATTACHMENT_MIME_TYPES = [
     "image/png",
     "image/jpeg",
@@ -54,17 +76,24 @@ AI_ATTACHMENT_MIME_TYPES = [
     "image/webp",
     "application/pdf"
 ]
+
+#---添付ファイル数制限エラーメッセージ---
 AI_ATTACHMENT_COUNT_ERROR_MESSAGE = (
     "⚠️ごめんね、みるぼが読める添付ファイルは1回に1つまでにゃ〜💦"
 )
+
+#---添付ファイル容量制限エラーメッセージ---
 AI_ATTACHMENT_SIZE_ERROR_MESSAGE = (
     "⚠️ごめんね、添付ファイルは10MBまでにしてほしいにゃ〜💦"
 )
+
+#---添付ファイル種類制限エラーメッセージ---
 AI_ATTACHMENT_TYPE_ERROR_MESSAGE = (
     "⚠️ごめんね、みるぼが読めるのは画像(png, jpeg, gif, webp)と\n"
     "pdfだけなんだにゃ〜💦"
 )
 
+#---会議ログ生成プロンプト---
 AI_MAKE_MEETING_SUMMARY_PROMPT =f"""
 以下は、Discordの会議ログです。
 内容を分析し、以下のガイドラインに従って議事録を作成してください。
@@ -97,58 +126,7 @@ AI_MAKE_MEETING_SUMMARY_PROMPT =f"""
 --- 会議ログ ---
 """
 
-#===================================
-# 定数・グローバル変数・辞書の準備
-#===================================
-#=====タイムゾーンの指定=====
-JST = timezone(timedelta(hours=9), "JST")
-
-#=====辞書読込共通処理=====
-def load_data(data):
-    try:
-        # jsonが存在すれば
-        if os.path.exists(f"./data/{data}.json"):
-            # fileオブジェクト変数に格納
-            with open(f"./data/{data}.json", "r", encoding = "utf-8") as file:
-                print(f"loaded dict: {datetime.now(JST)} - {data}")
-                return json.load(file)
-        else:
-            #jsonが存在しない場合は、戻り値を空の辞書にする
-            print(f"dict {data}: not exist")
-            return {}
-    except Exception as e:
-        print(f"dict {data}: load error: {e}")
-        return {}
-    
-#=====各辞書読込前処理=====
-#---統合辞書---
-raw_data = load_data("all_data")
-try:
-    if raw_data:
-        print("exist raw_data")
-        all_data = {int(key): value for key, value in raw_data.items()}
-        print(f"all_data: {all_data}")
-        for guild_id, guild_dict in all_data.items():
-            # リマインダー辞書キーのdtをdatetime型に戻す
-            all_data[guild_id]["reminders"] = {datetime.fromisoformat(key): value for key, value in guild_dict["reminders"].items()}
-            # 攻城予定辞書キーのdtをdatetime型に戻す
-            all_data[guild_id]["npc_attack_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["npc_attack_plans"].items()}
-            # 作戦予定辞書キーのdtをdatetime型に戻す
-            all_data[guild_id]["operation_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["operation_plans"].items()}
-            # 投票辞書キーのmsg_idをint型に戻す
-            all_data[guild_id]["votes"] = {int(key): value for key, value in guild_dict["votes"].items()}
-            # 代理投票辞書キーのmsg_idをint型に戻す
-            all_data[guild_id]["proxy_votes"] = {int(key): value for key, value in guild_dict["proxy_votes"].items()}
-    else:
-        print("not exist raw_data")
-        all_data = {}
-except Exception as e:
-    print(f"raw_data convert error: {e}")
-    all_data = {}
-
-print(f"dict all_data: {all_data}")
-
-#---録音セッション---
+#=====録音セッション=====
 active_meeting_session = None
 
 #=====辞書プリセット処理=====
@@ -207,6 +185,51 @@ def clean_slash_options(func):
 #---------------
 # 辞書関係
 #---------------
+#=====辞書読込共通処理=====
+def load_data(data):
+    try:
+        # jsonが存在すれば
+        if os.path.exists(f"./data/{data}.json"):
+            # fileオブジェクト変数に格納
+            with open(f"./data/{data}.json", "r", encoding = "utf-8") as file:
+                print(f"loaded dict: {datetime.now(JST)} - {data}")
+                return json.load(file)
+        else:
+            #jsonが存在しない場合は、戻り値を空の辞書にする
+            print(f"dict {data}: not exist")
+            return {}
+    except Exception as e:
+        print(f"dict {data}: load error: {e}")
+        return {}
+    
+#=====各辞書読込前処理=====
+#---統合辞書---
+raw_data = load_data("all_data")
+try:
+    if raw_data:
+        print("exist raw_data")
+        all_data = {int(key): value for key, value in raw_data.items()}
+        print(f"all_data: {all_data}")
+        for guild_id, guild_dict in all_data.items():
+            # リマインダー辞書キーのdtをdatetime型に戻す
+            all_data[guild_id]["reminders"] = {datetime.fromisoformat(key): value for key, value in guild_dict["reminders"].items()}
+            # 攻城予定辞書キーのdtをdatetime型に戻す
+            all_data[guild_id]["npc_attack_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["npc_attack_plans"].items()}
+            # 作戦予定辞書キーのdtをdatetime型に戻す
+            all_data[guild_id]["operation_plans"] = {datetime.fromisoformat(key): value for key, value in guild_dict["operation_plans"].items()}
+            # 投票辞書キーのmsg_idをint型に戻す
+            all_data[guild_id]["votes"] = {int(key): value for key, value in guild_dict["votes"].items()}
+            # 代理投票辞書キーのmsg_idをint型に戻す
+            all_data[guild_id]["proxy_votes"] = {int(key): value for key, value in guild_dict["proxy_votes"].items()}
+    else:
+        print("not exist raw_data")
+        all_data = {}
+except Exception as e:
+    print(f"raw_data convert error: {e}")
+    all_data = {}
+
+print(f"dict all_data: {all_data}")
+
 #=====辞書をjsonファイルに保存=====
 def export_data(data: dict, name: str):
     try:
@@ -532,6 +555,7 @@ async def get_ai_attachment(message):
     if len(message.attachments) > 1:
         return None, AI_ATTACHMENT_COUNT_ERROR_MESSAGE
 
+    # メッセージから添付ファイルを取得
     attachment = message.attachments[0]
     
     # 添付ファイルのサイズが10MBを超える場合はエラーを返す
@@ -1371,6 +1395,370 @@ def make_attack_npc_mail(guild_id):
 
     return "\\n\\n".join(lines)
 
+#---------------
+# 録音関係
+#---------------
+#=====Watsonによる文字起こし=====
+def transcribe_wav(path):
+    # WatsonSSTをクライアントとして呼び込み
+    client = SpeechToTextV1(
+        authenticator=IAMAuthenticator(os.environ["WATSON_STT_APIKEY"])
+    )
+    client.set_service_url(os.environ["WATSON_STT_URL"])
+    client.set_http_config({"timeout": 60})
+
+    # waveファイルから音声バイナリとメタ情報を取得
+    with wave.open(path, "rb") as source:
+        pcm = source.readframes(source.getnframes())
+        sample_width = source.getsampwidth()
+        sample_rate = source.getframerate()
+        channels = source.getnchannels()
+
+    # 16bitステレオ以外の場合はエラーを返す
+    if sample_width != 2 or channels != 2:
+        raise ValueError("16bit・ステレオのWAVを想定しています")
+
+    # 音声をモノラルに変換
+    mono_pcm = audioop.tomono(pcm, sample_width, 0.5, 0.5)
+
+    # モノラル変換した音声にメタ情報を付加してwaveファイルに戻す
+    with BytesIO() as audio:
+        with wave.open(audio, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(sample_width)
+            wav.setframerate(sample_rate)
+            wav.writeframes(mono_pcm)
+
+        # シーク位置を先頭に設定
+        audio.seek(0)
+        
+        # waveファイルをWatsonSTTに渡す
+        response = client.recognize(
+            audio=audio,
+            content_type="audio/wav",
+            model=os.getenv("WATSON_STT_MODEL", "ja-JP_Multimedia"),
+        ).get_result()
+
+    # STT結果をリストに格納
+    texts = []
+    for result in response.get("results", []):
+        alternatives = result.get("alternatives", [])
+        if alternatives:
+            text = alternatives[0].get("transcript", "").strip()
+            if text:
+                texts.append(text)
+
+    return "".join(texts)
+
+#=====WAV保存と文字起こしの依頼=====
+def write_test_wav(
+    path, pcm, started_at, user_id, name, stt_executor
+):
+    try:
+        with wave.open(path, "wb") as wav:
+            wav.setnchannels(2)
+            wav.setsampwidth(2)
+            wav.setframerate(48_000)
+            wav.writeframes(pcm)
+    finally:
+        # 保存後は、この関数からPCMへの参照を外す
+        pcm = None
+
+    print(
+        f"[voice_receive_test] WAV: {path} "
+        f"started_at={started_at.isoformat()}",
+        flush=True,
+    )
+
+    # STT担当にはPCMを渡さない
+    return stt_executor.submit(
+        transcribe_event,
+        path,
+        started_at,
+        user_id,
+        name,
+    )
+
+#=====保存済みWAVからイベントを生成=====
+def transcribe_event(path, started_at, user_id, name):
+    text = transcribe_wav(path)
+
+    if not text:
+        print(f"[voice_receive_test] STT empty: {path}", flush=True)
+        return None
+
+    return {
+        "time": started_at,
+        "name": name,
+        "text": text,
+        "user_id": user_id,
+        "_wav_filename": os.path.basename(path),
+    }
+
+#=====保存と文字起こしの両方の完了を待つ=====
+async def wait_audio_job(save_job):
+    stt_job = await asyncio.wrap_future(save_job)
+    return await asyncio.wrap_future(stt_job)
+
+#=====録音手動停止・自動停止の共通処理=====
+async def finish_recording(session, channel, status_message=None):
+    global active_meeting_session
+
+    if active_meeting_session is not session or session["publishing"]:
+        return
+
+    # awaitより前に重複実行を防ぐ
+    session["publishing"] = True
+    session["collecting"] = False
+
+    try:
+        # 手動停止なら、待機中の自動停止タイマーを止める。
+        # 自動停止自身が呼んだ場合は、自分をキャンセルしない。
+        empty_task = session.get("empty_voice_task")
+        if (
+            empty_task is not None
+            and empty_task is not asyncio.current_task()
+        ):
+            empty_task.cancel()
+            try:
+                await empty_task
+            except asyncio.CancelledError:
+                pass
+            session["empty_voice_task"] = None
+
+        if status_message is None:
+            status_message = await channel.send(
+                "⏹️人がいない状態が1分続いたので、録音を自動停止するよ"
+            )
+
+        if not session["audio_processed"]:
+            vc = session["voice_client"]
+            sink = session["sink"]
+            
+            # 最後の音声回収・ワーカー終了より先に、定期チェックを止める
+            idle_task = session.get("idle_task")
+            if idle_task is not None:
+                idle_task.cancel()
+                try:
+                    await idle_task
+                except asyncio.CancelledError:
+                    pass
+                session["idle_task"] = None
+
+            if not session["finished"].is_set():
+                vc.stop_recording()
+
+            # 受信処理の終了を確認してから、残りの音声を取り出す
+            await asyncio.wait_for(
+                session["finished"].wait(),
+                timeout=10,
+            )
+
+            for user_id in list(sink.current_pcm_by_user):
+                sink.flush_user(user_id)
+
+            # 文字起こしの完了待ち中は、VCから退出してよい
+            if vc.is_connected():
+                await vc.disconnect(force=True)
+
+            # 再実行時には、すでに回収したジョブを処理しない
+            jobs = {
+                job
+                for job in sink.wav_jobs
+                if job not in session["processed_jobs"]
+            }
+
+            async def get_result(job):
+                try:
+                    event = await wait_audio_job(job)
+                    return job, event, None
+                except Exception as e:
+                    return job, None, e
+
+            for completed in asyncio.as_completed(
+                [get_result(job) for job in jobs]
+            ):
+                job, event, error = await completed
+                session["processed_jobs"].add(job)
+
+                if error is not None:
+                    session["audio_errors"].append(str(error))
+                    print(
+                        f"[recording_stop] STT error: "
+                        f"{type(error).__name__}: {error}",
+                        flush=True,
+                    )
+                    continue
+
+                if event is None:
+                    continue
+
+                path = os.path.join(
+                    session["output_dir"],
+                    event.pop("_wav_filename"),
+                )
+                session["events"].append(event)
+
+                try:
+                    await asyncio.to_thread(os.remove, path)
+                    print(
+                        f"[recording_stop] deleted: {path}",
+                        flush=True,
+                    )
+                except OSError as e:
+                    # イベント追加は成功しているため、削除失敗はログに残す
+                    print(
+                        f"[recording_stop] WAV削除失敗: {path}: {e}",
+                        flush=True,
+                    )
+
+            await asyncio.to_thread(
+                session["wav_executor"].shutdown,
+                wait=True,
+            )
+            
+            await asyncio.to_thread(
+                session["stt_executor"].shutdown,
+                wait=True,
+            )
+
+            # 完了済みジョブへの参照を外す
+            sink.wav_jobs.clear()
+            session["processed_jobs"].clear()
+            session["audio_processed"] = True
+
+        # 音声の回収後に、チャットと合わせて発言の有無を判定する
+        events = session["events"]
+
+        if session["audio_errors"]:
+            await status_message.edit(
+                content=(
+                    "⚠️一部の音声の文字起こしに失敗したよ"
+                    "記録できた発言から議事録を作成するよ\n"
+                    f"失敗したWAVの確認先: {session['output_dir']}"
+                )
+            )
+
+        if not events:
+            await status_message.edit(
+                content=(
+                    "⚠️議事録にできる発言がなかったよ\n"
+                    f"音声の確認先: {session['output_dir']}"
+                )
+            )
+        else:
+            # エラー通知を残せるよう、議事録は別メッセージに出す
+            summary_message = await channel.send(
+                f"{bot.user.display_name}が考え中…🤔"
+            )
+            await make_meeting_log(
+                events,
+                channel,
+                summary_message,
+            )
+
+            if not session["audio_errors"]:
+                await status_message.edit(
+                    content="⏹️録音を停止して、議事録作成処理が完了したよ🫡"
+                )
+
+    except Exception as e:
+        print(f"[recording_stop] {type(e).__name__}: {e}", flush=True)
+        await channel.send(
+            "⚠️停止・議事録作成処理に失敗したよ。\n"
+            "ログを確認して、もう一度 `/recording_stop` を実行してね"
+        )
+        return
+
+    else:
+        active_meeting_session = None
+
+    finally:
+        session["publishing"] = False
+
+#=====人がいない状態が60秒続いたら自動停止=====
+async def stop_if_voice_empty(session):
+    try:
+        await asyncio.sleep(60)
+
+        if (
+            active_meeting_session is not session
+            or session["publishing"]
+            or not session.get("ready", False)
+        ):
+            return
+
+        guild = bot.get_guild(session["guild_id"])
+        voice_channel = (
+            guild.get_channel(session["voice_channel_id"])
+            if guild is not None
+            else None
+        )
+
+        if voice_channel is None:
+            return
+
+        # タイマー終了時にも、人が戻っていないか確認する
+        if any(not member.bot for member in voice_channel.members):
+            return
+
+        output_channel = bot.get_channel(session["output_channel_id"])
+        if output_channel is None:
+            output_channel = await bot.fetch_channel(
+                session["output_channel_id"]
+            )
+
+        await finish_recording(session, output_channel)
+
+    except asyncio.CancelledError:
+        raise
+
+    except Exception as e:
+        print(
+            f"[auto_recording_stop] {type(e).__name__}: {e}",
+            flush=True,
+        )
+
+    finally:
+        if session.get("empty_voice_task") is asyncio.current_task():
+            session["empty_voice_task"] = None
+
+
+#=====参加者の状態に合わせてタイマー開始・解除=====
+def update_empty_voice_timer(session):
+    if (
+        active_meeting_session is not session
+        or not session.get("ready", False)
+        or session["publishing"]
+    ):
+        return
+
+    guild = bot.get_guild(session["guild_id"])
+    voice_channel = (
+        guild.get_channel(session["voice_channel_id"])
+        if guild is not None
+        else None
+    )
+
+    if voice_channel is None:
+        return
+
+    task = session.get("empty_voice_task")
+    has_human = any(
+        not member.bot for member in voice_channel.members
+    )
+
+    if has_human:
+        if task is not None:
+            task.cancel()
+            session["empty_voice_task"] = None
+        return
+
+    if task is None or task.done():
+        session["empty_voice_task"] = asyncio.create_task(
+            stop_if_voice_empty(session)
+        )
+
 #===============
 # クラス定義
 #===============
@@ -1725,6 +2113,125 @@ class NpcAttackPlanSelect(View):
         await interaction.channel.send(
             content=message
         )
+    
+#---------------
+# 録音関係
+#---------------
+#=====録音テスト=====
+class SpeechTestSink(discord.sinks.PCMSink):
+    # プロパティを用意
+    def __init__(self, output_dir, wav_executor, stt_executor):
+        super().__init__()
+        self.audio_lock = threading.RLock()
+        self.output_dir = output_dir      # 出力先ディレクトリ
+        self.wav_executor = wav_executor  # waveファイルの処理実行インスタンス
+        self.stt_executor = stt_executor
+        self.current_pcm_by_user = {}     # 発話者ごとの音声の入れ物
+        self.last_voice_at = {}           # 発話者ごとの最終発言カウンター値の入れ物
+        self.segment_count = {}
+        self.wav_jobs = []
+        self.received_bytes = {}          # 
+        self.names_by_user = {}
+        self.segment_started_at = {}
+        
+        # 受信状況をテスト終了時に確認する
+        self.write_count = 0
+        self.human_count = 0
+        self.max_rms = 0
+
+    def write(self, data, user):
+        with self.audio_lock:
+            self._write(data, user)
+
+    def _write(self, data, user):
+        # 除外する前に、Pycordから呼ばれた回数を数える
+        self.write_count += 1
+        
+        # 発話者不明または発話者がBotのときは除外
+        if user is None or user.bot:
+            return
+
+        self.human_count += 1
+        
+        # 音声パケットからpcmを取得
+        pcm = data if isinstance(data, bytes) else data.pcm
+        
+        # pcmが空なら除外
+        if not pcm:
+            return
+
+        # 人間の音声で、実際にどこまで音量が上がったかを記録する
+        rms = audioop.rms(pcm, 2)
+        self.max_rms = max(self.max_rms, rms)
+        # if rms < 200:
+        #     return
+
+        # 経過時間を計測するためのパラメータを用意する
+        now = time.monotonic()
+        user_id = user.id
+        self.names_by_user[user_id] = user.display_name
+        last_voice_at = self.last_voice_at.get(user_id)
+
+        # 次の発話が来たら、前の発話をWAV書き出しに回す
+        if last_voice_at is not None and now - last_voice_at >= 1.5:
+            self.flush_user(user_id)
+
+        # 新しい発話の箱を作るときだけ、先頭の音声片を受け取った時刻を記録する
+        if user_id not in self.current_pcm_by_user:
+            self.current_pcm_by_user[user_id] = bytearray()
+            self.segment_started_at[user_id] = datetime.now(JST)
+        
+        self.current_pcm_by_user[user_id].extend(pcm)
+        self.last_voice_at[user_id] = now
+
+    def flush_user(self, user_id):
+        with self.audio_lock:
+            self._flush_user(user_id)
+
+    def _flush_user(self, user_id):
+        # 古い箱を辞書から取り出し、その箱ごと書き出し側に渡す
+        completed_pcm = self.current_pcm_by_user.pop(user_id, None)
+        if not completed_pcm:
+            return
+
+        index = self.segment_count.get(user_id, 0) + 1
+        self.segment_count[user_id] = index
+        path = os.path.join(self.output_dir, f"{user_id}_{index}.wav")
+
+        # 発話の開始時刻もPCMと一緒に書き出し側へ渡す
+        started_at = self.segment_started_at.pop(user_id)
+        job = self.wav_executor.submit(
+            write_test_wav,
+            path,
+            completed_pcm,
+            started_at,
+            user_id,
+            self.names_by_user[user_id],
+            self.stt_executor,
+        )
+
+
+        self.wav_jobs.append(job)
+        self.received_bytes[user_id] = (
+            self.received_bytes.get(user_id, 0) + len(completed_pcm)
+        )
+
+    def flush_idle(self):
+        with self.audio_lock:
+            now = time.monotonic()
+
+            for user_id in list(self.current_pcm_by_user):
+                last = self.last_voice_at.get(user_id)
+
+                if last is not None and now - last >= 1.5:
+                    self._flush_user(user_id)
+
+    async def monitor_idle(self, finished):
+        while not finished.is_set():
+            await asyncio.sleep(0.25)
+
+            if not finished.is_set():
+                self.flush_idle()
 
 #====================
 # イベントハンドラ
@@ -1784,6 +2291,7 @@ async def on_message(message):
         and message.guild.id == active_meeting_session["guild_id"]
         and message.channel.id in active_meeting_session["text_channel_ids"]
         and text
+        and active_meeting_session["collecting"] == True
     ):
         active_meeting_session["events"].append({
             "time": message.created_at,
@@ -1807,6 +2315,29 @@ async def on_message(message):
     
     # その他のコマンドは実行
     await bot.process_commands(message)
+
+# vc状況の変化を検知
+@bot.event
+async def on_voice_state_update(member, before, after):
+    session = active_meeting_session
+
+    if session is None or member.bot:
+        return
+
+    if member.guild.id != session["guild_id"]:
+        return
+
+    # ミュート・スピーカーミュートなどの変更は対象外
+    if before.channel == after.channel:
+        return
+
+    voice_channel_id = session["voice_channel_id"]
+
+    before_id = before.channel.id if before.channel else None
+    after_id = after.channel.id if after.channel else None
+
+    if voice_channel_id in (before_id, after_id):
+        update_empty_voice_timer(session)
 
 #===============
 # コマンド定義
@@ -2358,6 +2889,10 @@ async def recording_start(ctx: discord.ApplicationContext):
     command_channel = ctx.channel
     voice_channel = ctx.author.voice.channel
 
+    if ctx.guild.voice_client is not None:
+        await ctx.respond("⚠️すでにVCに接続しているよ", ephemeral=True)
+        return
+
     # 録音セッションに記録を行う
     active_meeting_session = {
         "guild_id": ctx.guild.id,
@@ -2368,41 +2903,238 @@ async def recording_start(ctx: discord.ApplicationContext):
             voice_channel.id
         },
         "started_at": datetime.now(JST),
+        "collecting": True,
+        "publishing": False,
         "events": [],
     }
-    await ctx.interaction.response.send_message("⏺️ボイスチャットの録音を開始したよ🫡")
+
+    session = active_meeting_session
+    session["ready"] = False
+    session["voice_client"] = None
+    session["finished"] = asyncio.Event()
+    session["audio_processed"] = False
+    session["audio_errors"] = []
+    session["processed_jobs"] = set()
+    session["empty_voice_task"] = None
+
+    await ctx.respond(f"{bot.user.display_name}が考え中…🤔")
+
+    async def on_recording_finished(_sink):
+        session["finished"].set()
+
+    try:
+        session["output_dir"] = tempfile.mkdtemp(prefix="meeting-voice-")
+        session["wav_executor"] = ThreadPoolExecutor(max_workers=1)
+        session["stt_executor"] = ThreadPoolExecutor(max_workers=1)
+
+        session["sink"] = SpeechTestSink(
+            session["output_dir"],
+            session["wav_executor"],
+            session["stt_executor"],
+        )
+
+        vc = await voice_channel.connect(timeout=10.0, reconnect=False)
+        session["voice_client"] = vc
+        vc.start_recording(session["sink"], on_recording_finished)
+
+        session["idle_task"] = asyncio.create_task(
+            session["sink"].monitor_idle(session["finished"])
+        )
+
+        session["ready"] = True
+        update_empty_voice_timer(session)
+
+    except Exception as e:
+        session["collecting"] = False
+
+        vc = session["voice_client"]
+        if vc is not None:
+            await vc.disconnect(force=True)
+
+        executor = session.get("wav_executor")
+        # 保存担当を先に終了し、STTへの追加依頼がなくなってから
+        # STT担当を終了する
+        for key in ("wav_executor", "stt_executor"):
+            executor = session.get(key)
+            if executor is not None:
+                await asyncio.to_thread(executor.shutdown, wait=True)
+
+        active_meeting_session = None
+        print(f"[recording_start] {type(e).__name__}: {e}", flush=True)
+        await ctx.interaction.edit_original_response(
+            content="⚠️録音の開始に失敗したよ"
+        )
+        return
+
+    await ctx.interaction.edit_original_response(
+        content="⏺️ボイスチャットの録音を開始したよ🫡"
+    )
 
 #=====/recording_stop コマンド=====
 @bot.slash_command(name="recording_stop", description="録音を停止するよ")
 async def recording_stop(ctx: discord.ApplicationContext):
     global active_meeting_session
 
+    session = active_meeting_session
+
     # 録音セッションを開始していない場合はエラーを返す
-    if active_meeting_session is None:
+    if session is None:
         await ctx.interaction.response.send_message("⚠️今は録音してないよ", ephemeral=True)
         return
-
+    
     # /recording_startと同じチャンネルでなければエラーを返す
-    output_channel_id = active_meeting_session["output_channel_id"]
+    output_channel_id = session["output_channel_id"]
     if ctx.channel.id != output_channel_id:
         await ctx.interaction.response.send_message(f"⚠️録音を開始したチャンネル(<#{output_channel_id}>)で実行してね", ephemeral=True)
         return
-    
-    # eventsを取得
-    events = active_meeting_session["events"]
-    
-    # eventsが空の場合はエラーを返す
-    if not events:
-        await ctx.interaction.response.send_message("️⚠️記録された発言はなかったよ", ephemeral=True)
-        return
-    
-    status_message = await ctx.respond(content="⏹️ボイスチャットの録音を停止したよ🫡")
-    
-    # eventsをログ化→Discordに要約とログを投稿
-    await make_meeting_log(events, ctx.channel, status_message)
 
-    # 録音セッションを解放
-    active_meeting_session = None
+    # eventsへの書き込みを停止
+    if not session.get("ready", False):
+        await ctx.respond("⚠️今は録音の準備中だよ", ephemeral=True)
+        return
+
+    if session["publishing"]:
+        await ctx.respond("⚠️今は議事録作成処理中だよ", ephemeral=True)
+        return
+
+    await ctx.respond("⏹️録音を停止して、議事録を作っているよ…🤔")
+    status_message = await ctx.interaction.original_response()
+
+    await finish_recording(
+        session,
+        ctx.channel,
+        status_message,
+    )
+
+"""
+#=====/voice_receive_test コマンド=====
+@bot.slash_command(name="voice_receive_test", description="VCの音声受信をテストするよ")
+async def voice_receive_test(ctx: discord.ApplicationContext):
+    voice = ctx.author.voice if isinstance(ctx.author, discord.Member) else None
+    
+    # コマンド実行者がVCに参加していない場合はエラーを返す
+    if voice is None or voice.channel is None:
+        await ctx.respond("⚠️先にVCに参加してね", ephemeral=True)
+        return
+
+    # すでに録音を開始している場合はエラーを返す
+    if ctx.guild.voice_client is not None:
+        await ctx.respond("⚠️すでに録音が開始されているよ", ephemeral=True)
+        return
+
+    # すでにセッションが開始されている場合はエラーを返す
+    if active_meeting_session is not None:
+        await ctx.respond("⚠️すでにセッションが開始されているよ", ephemeral=True)
+        return
+
+    await ctx.respond("🔊音声受信テストを準備中。BotがVCに入ったら話してね")
+
+    # 変数の準備
+    vc = None
+    finished = asyncio.Event()
+    test_events = []
+
+    async def on_recording_finished(_sink):
+        # 録音の終了を待ってから、残った発話を取り出す
+        finished.set()
+
+    try:
+        vc = await voice.channel.connect(timeout=10.0, reconnect=False)
+
+        output_dir = tempfile.mkdtemp(prefix="voice-test-")
+        # WAVは1本ずつ書き出す
+        with (
+            ThreadPoolExecutor(max_workers=1) as stt_executor,
+            ThreadPoolExecutor(max_workers=1) as wav_executor,
+        ):
+            sink = SpeechTestSink(
+                output_dir,
+                wav_executor,
+                stt_executor,
+            )
+            vc.start_recording(sink, on_recording_finished)
+            await asyncio.sleep(10)
+            vc.stop_recording()
+            await asyncio.wait_for(finished.wait(), timeout=10)
+
+            # 次の発話が来ないまま終了した区間も書き出す
+            for user_id in list(sink.current_pcm_by_user):
+                sink.flush_user(user_id)
+
+            # 保存・文字起こしが完了した結果を、
+            # Discordのイベントループ側でeventsへ追加する
+            pending = [
+                wait_audio_job(job)
+                for job in sink.wav_jobs
+            ]
+            errors = []
+
+            for completed in asyncio.as_completed(pending):
+                try:
+                    event = await completed
+                except Exception as e:
+                    errors.append(e)
+                    print(
+                        f"[voice_receive_test] STT error: "
+                        f"{type(e).__name__}: {e}",
+                        flush=True,
+                    )
+                    continue
+
+                if event is not None:
+                    path = os.path.join(
+                        output_dir,
+                        event.pop("_wav_filename"),
+                    )
+                    test_events.append(event)
+
+                    try:
+                        await asyncio.to_thread(os.remove, path)
+                        print(
+                            f"[voice_receive_test] deleted: {path}",
+                            flush=True,
+                        )
+                    except OSError as e:
+                        errors.append(e)
+                        print(
+                            f"[voice_receive_test] WAV削除失敗: "
+                            f"{path}: {e}",
+                            flush=True,
+                        )
+
+            test_events.sort(key=lambda item: item["time"])
+
+            print(
+                f"[voice_receive_test] events={test_events}",
+                flush=True,
+            )
+
+            if errors:
+                raise RuntimeError(
+                    f"{len(errors)}件の保存・文字起こしに失敗しました"
+                ) from errors[0]
+
+            if test_events:
+                status_message = await ctx.channel.send(
+                    f"{bot.user.display_name}が考え中…🤔"
+                )
+                await make_meeting_log(
+                    test_events,
+                    ctx.channel,
+                    status_message,
+                )
+
+        print(f"[voice_receive_test] bytes_by_user={sink.received_bytes}", flush=True)
+        result = f"⏹️テスト終了。音声を受信したユーザーは {len(sink.received_bytes)} 人だよ"
+    except Exception as e:
+        print(f"[voice_receive_test] {type(e).__name__}: {e}", flush=True)
+        result = "⚠️音声受信テストに失敗したよ。VPSのログを確認してね"
+    finally:
+        if vc is not None:
+            await vc.disconnect(force=True)
+
+    await ctx.interaction.edit_original_response(content=result)
+"""
 
 # Botを起動
 bot.run(os.getenv("DISCORD_TOKEN"))
