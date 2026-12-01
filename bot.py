@@ -692,7 +692,7 @@ def remove_tmp_file(filename: str):
         else:
             print(f"error: file not found")
     except Exception as e:
-        print(f"error deleting: {filename}: {e}")
+        print(f"error deleting: {filename}: {#=====手動停止・自動停止の共通処理=====
 
 #===============
 # 個別処理関数
@@ -1500,6 +1500,265 @@ async def wait_audio_job(save_job):
     stt_job = await asyncio.wrap_future(save_job)
     return await asyncio.wrap_future(stt_job)
 
+#=====録音手動停止・自動停止の共通処理=====
+async def finish_recording(session, channel, status_message=None):
+    global active_meeting_session
+
+    if active_meeting_session is not session or session["publishing"]:
+        return
+
+    # awaitより前に重複実行を防ぐ
+    session["publishing"] = True
+    session["collecting"] = False
+
+    try:
+        # 手動停止なら、待機中の自動停止タイマーを止める。
+        # 自動停止自身が呼んだ場合は、自分をキャンセルしない。
+        empty_task = session.get("empty_voice_task")
+        if (
+            empty_task is not None
+            and empty_task is not asyncio.current_task()
+        ):
+            empty_task.cancel()
+            try:
+                await empty_task
+            except asyncio.CancelledError:
+                pass
+            session["empty_voice_task"] = None
+
+        if status_message is None:
+            status_message = await channel.send(
+                "⏹️人がいない状態が1分続いたので、録音を自動停止するよ"
+            )
+
+        if not session["audio_processed"]:
+            vc = session["voice_client"]
+            sink = session["sink"]
+            
+            # 最後の音声回収・ワーカー終了より先に、定期チェックを止める
+            idle_task = session.get("idle_task")
+            if idle_task is not None:
+                idle_task.cancel()
+                try:
+                    await idle_task
+                except asyncio.CancelledError:
+                    pass
+                session["idle_task"] = None
+
+            if not session["finished"].is_set():
+                vc.stop_recording()
+
+            # 受信処理の終了を確認してから、残りの音声を取り出す
+            await asyncio.wait_for(
+                session["finished"].wait(),
+                timeout=10,
+            )
+
+            for user_id in list(sink.current_pcm_by_user):
+                sink.flush_user(user_id)
+
+            # 文字起こしの完了待ち中は、VCから退出してよい
+            if vc.is_connected():
+                await vc.disconnect(force=True)
+
+            # 再実行時には、すでに回収したジョブを処理しない
+            jobs = {
+                job
+                for job in sink.wav_jobs
+                if job not in session["processed_jobs"]
+            }
+
+            async def get_result(job):
+                try:
+                    event = await wait_audio_job(job)
+                    return job, event, None
+                except Exception as e:
+                    return job, None, e
+
+            for completed in asyncio.as_completed(
+                [get_result(job) for job in jobs]
+            ):
+                job, event, error = await completed
+                session["processed_jobs"].add(job)
+
+                if error is not None:
+                    session["audio_errors"].append(str(error))
+                    print(
+                        f"[recording_stop] STT error: "
+                        f"{type(error).__name__}: {error}",
+                        flush=True,
+                    )
+                    continue
+
+                if event is None:
+                    continue
+
+                path = os.path.join(
+                    session["output_dir"],
+                    event.pop("_wav_filename"),
+                )
+                session["events"].append(event)
+
+                try:
+                    await asyncio.to_thread(os.remove, path)
+                    print(
+                        f"[recording_stop] deleted: {path}",
+                        flush=True,
+                    )
+                except OSError as e:
+                    # イベント追加は成功しているため、削除失敗はログに残す
+                    print(
+                        f"[recording_stop] WAV削除失敗: {path}: {e}",
+                        flush=True,
+                    )
+
+            await asyncio.to_thread(
+                session["wav_executor"].shutdown,
+                wait=True,
+            )
+            
+            await asyncio.to_thread(
+                session["stt_executor"].shutdown,
+                wait=True,
+            )
+
+            # 完了済みジョブへの参照を外す
+            sink.wav_jobs.clear()
+            session["processed_jobs"].clear()
+            session["audio_processed"] = True
+
+        # 音声の回収後に、チャットと合わせて発言の有無を判定する
+        events = session["events"]
+
+        if session["audio_errors"]:
+            await status_message.edit(
+                content=(
+                    "⚠️一部の音声の文字起こしに失敗したよ。"
+                    "記録できた発言から議事録を作成するよ。\n"
+                    f"失敗したWAVの確認先: {session['output_dir']}"
+                )
+            )
+
+        if not events:
+            await status_message.edit(
+                content=(
+                    "⚠️議事録にできる発言がなかったよ。\n"
+                    f"音声の確認先: {session['output_dir']}"
+                )
+            )
+        else:
+            # エラー通知を残せるよう、議事録は別メッセージに出す
+            summary_message = await channel.send(
+                f"{bot.user.display_name}が考え中…🤔"
+            )
+            await make_meeting_log(
+                events,
+                channel,
+                summary_message,
+            )
+
+            if not session["audio_errors"]:
+                await status_message.edit(
+                    content="⏹️録音を停止して、議事録作成処理が完了したよ"
+                )
+
+    except Exception as e:
+        print(f"[recording_stop] {type(e).__name__}: {e}", flush=True)
+        await channel.send(
+            "⚠️停止・議事録作成処理に失敗したよ。\n"
+            "VPSのログを確認して、もう一度 `/recording_stop` を実行してね"
+        )
+        return
+
+    else:
+        active_meeting_session = None
+
+    finally:
+        session["publishing"] = False
+
+#=====人がいない状態が60秒続いたら自動停止=====
+async def stop_if_voice_empty(session):
+    try:
+        await asyncio.sleep(60)
+
+        if (
+            active_meeting_session is not session
+            or session["publishing"]
+            or not session.get("ready", False)
+        ):
+            return
+
+        guild = bot.get_guild(session["guild_id"])
+        voice_channel = (
+            guild.get_channel(session["voice_channel_id"])
+            if guild is not None
+            else None
+        )
+
+        if voice_channel is None:
+            return
+
+        # タイマー終了時にも、人が戻っていないか確認する
+        if any(not member.bot for member in voice_channel.members):
+            return
+
+        output_channel = bot.get_channel(session["output_channel_id"])
+        if output_channel is None:
+            output_channel = await bot.fetch_channel(
+                session["output_channel_id"]
+            )
+
+        await finish_recording(session, output_channel)
+
+    except asyncio.CancelledError:
+        raise
+
+    except Exception as e:
+        print(
+            f"[auto_recording_stop] {type(e).__name__}: {e}",
+            flush=True,
+        )
+
+    finally:
+        if session.get("empty_voice_task") is asyncio.current_task():
+            session["empty_voice_task"] = None
+
+
+#=====参加者の状態に合わせてタイマー開始・解除=====
+def update_empty_voice_timer(session):
+    if (
+        active_meeting_session is not session
+        or not session.get("ready", False)
+        or session["publishing"]
+    ):
+        return
+
+    guild = bot.get_guild(session["guild_id"])
+    voice_channel = (
+        guild.get_channel(session["voice_channel_id"])
+        if guild is not None
+        else None
+    )
+
+    if voice_channel is None:
+        return
+
+    task = session.get("empty_voice_task")
+    has_human = any(
+        not member.bot for member in voice_channel.members
+    )
+
+    if has_human:
+        if task is not None:
+            task.cancel()
+            session["empty_voice_task"] = None
+        return
+
+    if task is None or task.done():
+        session["empty_voice_task"] = asyncio.create_task(
+            stop_if_voice_empty(session)
+        )
+
 #===============
 # クラス定義
 #===============
@@ -2056,6 +2315,29 @@ async def on_message(message):
     
     # その他のコマンドは実行
     await bot.process_commands(message)
+
+# vc状況の変化を検知
+@bot.event
+async def on_voice_state_update(member, before, after):
+    session = active_meeting_session
+
+    if session is None or member.bot:
+        return
+
+    if member.guild.id != session["guild_id"]:
+        return
+
+    # ミュート・スピーカーミュートなどの変更は対象外
+    if before.channel == after.channel:
+        return
+
+    voice_channel_id = session["voice_channel_id"]
+
+    before_id = before.channel.id if before.channel else None
+    after_id = after.channel.id if after.channel else None
+
+    if voice_channel_id in (before_id, after_id):
+        update_empty_voice_timer(session)
 
 #===============
 # コマンド定義
@@ -2633,6 +2915,7 @@ async def recording_start(ctx: discord.ApplicationContext):
     session["audio_processed"] = False
     session["audio_errors"] = []
     session["processed_jobs"] = set()
+    session["empty_voice_task"] = None
 
     await ctx.respond("🔊録音を準備しているよ")
 
@@ -2659,6 +2942,7 @@ async def recording_start(ctx: discord.ApplicationContext):
         )
 
         session["ready"] = True
+        update_empty_voice_timer(session)
 
     except Exception as e:
         session["collecting"] = False
@@ -2713,159 +2997,14 @@ async def recording_stop(ctx: discord.ApplicationContext):
         await ctx.respond("⚠️いま停止・議事録作成処理中だよ", ephemeral=True)
         return
 
-    # awaitより前に重複実行を防ぐ
-    session["publishing"] = True
-    session["collecting"] = False
+    await ctx.respond("⏹️録音を停止して、文字起こしを回収しているよ")
+    status_message = await ctx.interaction.original_response()
 
-    try:
-        await ctx.respond("⏹️録音を停止して、文字起こしを回収しているよ")
-        status_message = await ctx.interaction.original_response()
-
-        if not session["audio_processed"]:
-            vc = session["voice_client"]
-            sink = session["sink"]
-            
-            # 最後の音声回収・ワーカー終了より先に、定期チェックを止める
-            idle_task = session.get("idle_task")
-            if idle_task is not None:
-                idle_task.cancel()
-                try:
-                    await idle_task
-                except asyncio.CancelledError:
-                    pass
-                session["idle_task"] = None
-
-            if not session["finished"].is_set():
-                vc.stop_recording()
-
-            # 受信処理の終了を確認してから、残りの音声を取り出す
-            await asyncio.wait_for(
-                session["finished"].wait(),
-                timeout=10,
-            )
-
-            for user_id in list(sink.current_pcm_by_user):
-                sink.flush_user(user_id)
-
-            # 文字起こしの完了待ち中は、VCから退出してよい
-            if vc.is_connected():
-                await vc.disconnect(force=True)
-
-            # 再実行時には、すでに回収したジョブを処理しない
-            jobs = {
-                job
-                for job in sink.wav_jobs
-                if job not in session["processed_jobs"]
-            }
-
-            async def get_result(job):
-                try:
-                    event = await wait_audio_job(job)
-                    return job, event, None
-                except Exception as e:
-                    return job, None, e
-
-            for completed in asyncio.as_completed(
-                [get_result(job) for job in jobs]
-            ):
-                job, event, error = await completed
-                session["processed_jobs"].add(job)
-
-                if error is not None:
-                    session["audio_errors"].append(str(error))
-                    print(
-                        f"[recording_stop] STT error: "
-                        f"{type(error).__name__}: {error}",
-                        flush=True,
-                    )
-                    continue
-
-                if event is None:
-                    continue
-
-                path = os.path.join(
-                    session["output_dir"],
-                    event.pop("_wav_filename"),
-                )
-                session["events"].append(event)
-
-                try:
-                    await asyncio.to_thread(os.remove, path)
-                    print(
-                        f"[recording_stop] deleted: {path}",
-                        flush=True,
-                    )
-                except OSError as e:
-                    # イベント追加は成功しているため、削除失敗はログに残す
-                    print(
-                        f"[recording_stop] WAV削除失敗: {path}: {e}",
-                        flush=True,
-                    )
-
-            await asyncio.to_thread(
-                session["wav_executor"].shutdown,
-                wait=True,
-            )
-            
-            await asyncio.to_thread(
-                session["stt_executor"].shutdown,
-                wait=True,
-            )
-
-            # 完了済みジョブへの参照を外す
-            sink.wav_jobs.clear()
-            session["processed_jobs"].clear()
-            session["audio_processed"] = True
-
-        # 音声の回収後に、チャットと合わせて発言の有無を判定する
-        events = session["events"]
-
-        if session["audio_errors"]:
-            await status_message.edit(
-                content=(
-                    "⚠️一部の音声の文字起こしに失敗したよ。"
-                    "記録できた発言から議事録を作成するよ。\n"
-                    f"失敗したWAVの確認先: {session['output_dir']}"
-                )
-            )
-
-        if not events:
-            await status_message.edit(
-                content=(
-                    "⚠️議事録にできる発言がなかったよ。\n"
-                    f"音声の確認先: {session['output_dir']}"
-                )
-            )
-        else:
-            # エラー通知を残せるよう、議事録は別メッセージに出す
-            summary_message = await ctx.channel.send(
-                f"{bot.user.display_name}が考え中…🤔"
-            )
-            await make_meeting_log(
-                events,
-                ctx.channel,
-                summary_message,
-            )
-
-            if not session["audio_errors"]:
-                await status_message.edit(
-                    content="⏹️録音を停止して、議事録作成処理が完了したよ"
-                )
-
-    except Exception as e:
-        print(f"[recording_stop] {type(e).__name__}: {e}", flush=True)
-        await ctx.respond(
-            "⚠️停止・議事録作成処理に失敗したよ。\n"
-            "VPSのログを確認して、もう一度 `/recording_stop` を実行してね",
-            ephemeral=True,
-        )
-        return
-
-    else:
-        active_meeting_session = None
-
-    finally:
-        session["publishing"] = False
+    await finish_recording(
+        session,
+        ctx.channel,
+        status_message,
+    )
 
 #=====/voice_receive_test コマンド=====
 @bot.slash_command(name="voice_receive_test", description="VCの音声受信をテストするよ")
